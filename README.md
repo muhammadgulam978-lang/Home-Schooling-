@@ -4,7 +4,21 @@ A responsive, static UI prototype mapping all 53 proposed screens in the Academy
 
 ## Open the prototype
 
-Open `index.html` in a modern browser. Sign-in offers Student, Parent & Family, and Staff/Admin portals. Parent sign-in opens one unified family workspace with Academy learner linking, progress, classes, plans, checkout and invoices, plus Home School profile setup, separate consent choices, baseline checks, ILP proposal and approval, daily schedule, portfolio review, family reports, mentor requests, and exam-pathway guidance. Home School routes are grouped under this same Parent portal; the approved-plan flow still unlocks child-facing day, lesson, projects, portfolio, and help views. Signup offers parent/guardian and adult educator demo journeys. Sign-ins are simulated and do not authenticate accounts. Use **Log out** to return to the matching portal's sign-in page.
+Open `index.html` in a modern browser. Sign-in offers Student, Parent & Family, and Staff/Admin portals. Parent sign-in opens one unified family workspace with Academy learner linking, progress, classes, plans, checkout and invoices, plus Home School profile setup, separate consent choices, baseline checks, ILP proposal and approval, daily schedule, portfolio review, family reports, mentor requests, and exam-pathway guidance. Home School routes are grouped under this same Parent portal; the approved-plan flow still unlocks child-facing day, lesson, projects, portfolio, and help views. Signup offers parent/guardian and adult educator demo journeys. The authentication screens share a responsive branded layout and display sample credentials with a one-click fill action. Demo credentials are validated in the browser only; they do not authenticate accounts or protect portal data. Use **Log out** to return to the matching portal's sign-in page.
+
+### Demo logins
+
+| Portal / role | Demo email | Password |
+| --- | --- | --- |
+| Student | `ayaan@student.demo` | `Learn123!` |
+| Parent / guardian | `guardian@family.demo` | `Family123!` |
+| Tutor | `sara@tutor.demo` | `Tutor123!` |
+| Academy admin | `admin@academy.demo` | `Admin123!` |
+| Content expert | `content@academy.demo` | `Content123!` |
+| Finance admin | `finance@academy.demo` | `Finance123!` |
+| System admin | `system@academy.demo` | `System123!` |
+
+The student login also accepts learner ID `STU-1001` with the student password. These are public, hard-coded demo credentials for this front-end prototype only. Signup, password recovery, and login do not create or modify real accounts, send email, or connect to a server.
 
 The sidebar keeps the same shared app-shell layout across workspaces and presents role-specific navigation. Academy operations, finance, system, content, tutor, and student screens remain in their respective workspaces. Academy Parent and Home School guardian features now share one Parent portal navigation and sign-in, with distinct sections for each workflow. The **All 53 demo screens** shortcut has been removed from portal sidebars; the Academy directory page and its mapped routes remain available as a navigation aid.
 

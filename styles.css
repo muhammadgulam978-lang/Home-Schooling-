@@ -792,6 +792,22 @@ textarea:focus-visible {
   background: #eaf8f6;
 }
 
+.splash-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 11px;
+}
+
+.button-splash-outline {
+  border-color: rgb(255 255 255 / 28%);
+  background: rgb(255 255 255 / 6%);
+  color: #fff;
+}
+
+.button-splash-outline:hover {
+  background: rgb(255 255 255 / 14%);
+}
+
 .splash-trust {
   display: flex;
   align-items: center;
@@ -1150,8 +1166,8 @@ textarea:focus-visible {
 .auth-layout {
   display: grid;
   min-height: 100vh;
-  grid-template-columns: minmax(300px, 0.85fr) 1.15fr;
-  background: white;
+  grid-template-columns: minmax(320px, 0.92fr) minmax(0, 1.08fr);
+  background: #f3f7fb;
 }
 
 .auth-brand-panel {
@@ -1161,7 +1177,7 @@ textarea:focus-visible {
   flex-direction: column;
   padding: 35px clamp(28px, 5vw, 75px);
   overflow: hidden;
-  background: var(--navy);
+  background: linear-gradient(145deg, #10243d, #173b60 66%, #1c5964);
   color: white;
 }
 
@@ -1236,12 +1252,17 @@ textarea:focus-visible {
   display: grid;
   min-height: 100vh;
   place-items: center;
-  padding: 48px 30px;
-  background: #fff;
+  padding: 38px clamp(22px, 4vw, 58px);
+  background: linear-gradient(145deg, #f8fafc, #edf3fa);
 }
 
 .auth-form-wrap {
-  width: min(100%, 430px);
+  width: min(100%, 500px);
+  padding: clamp(24px, 3vw, 38px);
+  border: 1px solid #e6ebf2;
+  border-radius: 20px;
+  background: #fff;
+  box-shadow: 0 20px 60px rgb(23 45 74 / 9%);
 }
 
 .auth-mobile-brand {
@@ -1336,6 +1357,84 @@ textarea:focus-visible {
 .portal-choice-staff {
   min-height: 58px;
   background: var(--surface);
+}
+
+.auth-form-wrap > .back-link {
+  margin-bottom: 20px;
+}
+
+.auth-feedback:empty {
+  display: none;
+}
+
+.auth-feedback:not(:empty) {
+  padding: 9px 11px;
+  border: 1px solid #f1c7c7;
+  border-radius: 8px;
+  background: #fff5f5;
+  color: #9c3d3d;
+}
+
+.demo-accounts {
+  display: grid;
+  gap: 8px;
+  margin-top: 18px;
+  padding: 13px;
+  border: 1px solid #e4eaf2;
+  border-radius: 11px;
+  background: #f7f9fc;
+}
+
+.demo-accounts-heading {
+  display: grid;
+  gap: 3px;
+  margin-bottom: 2px;
+}
+
+.demo-accounts-heading strong {
+  color: #33465e;
+  font-size: 11px;
+}
+
+.demo-accounts-heading small {
+  color: #7a8798;
+  font-size: 9px;
+}
+
+.demo-account-row {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid #e7ebf1;
+}
+
+.demo-account-row > span {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.demo-account-row strong {
+  color: #41536a;
+  font-size: 9px;
+}
+
+.demo-account-row small {
+  overflow-wrap: anywhere;
+  color: #7d8999;
+  font-size: 8px;
+}
+
+.demo-account-row .text-link {
+  flex: 0 0 auto;
+  padding: 5px 8px;
+  border: 1px solid #dbe5f2;
+  border-radius: 7px;
+  background: #fff;
+  font-size: 9px;
 }
 
 .auth-demo-banner {

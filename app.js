@@ -719,14 +719,28 @@ function renderShell(content, title, subtitle = "Your learning space") {
     </div>`;
 }
 
+const demoAuthAccounts = [
+  { portal: "student", role: "student", label: "Student", account: "ayaan@student.demo", password: "Learn123!", route: "dashboard", workspace: "Student learning" },
+  { portal: "parent", role: "parent", label: "Parent / guardian", account: "guardian@family.demo", password: "Family123!", route: "parent-dashboard", workspace: "Parent portal" },
+  { portal: "staff", role: "adult-educator", label: "Tutor", account: "sara@tutor.demo", password: "Tutor123!", route: "tutor-dashboard", workspace: "Tutor portal" },
+  { portal: "staff", role: "admin", label: "Academy admin", account: "admin@academy.demo", password: "Admin123!", route: "academy-overview", workspace: "Academy operations" },
+  { portal: "staff", role: "admin", label: "Content expert", account: "content@academy.demo", password: "Content123!", route: "curriculum-catalog", workspace: "Content operations" },
+  { portal: "staff", role: "admin", label: "Finance admin", account: "finance@academy.demo", password: "Finance123!", route: "finance-reconciliation", workspace: "Finance operations" },
+  { portal: "staff", role: "admin", label: "System admin", account: "system@academy.demo", password: "System123!", route: "audit-integrations", workspace: "System operations" },
+];
+
 function renderAuth(route) {
+  const demoAccountsFor = (portal) => demoAuthAccounts
+    .filter((account) => account.portal === portal)
+    .map((account) => `<div class="demo-account-row"><span><strong>${escapeHtml(account.label)}</strong><small>${escapeHtml(account.account)} · ${escapeHtml(account.password)}</small></span><button class="text-link" type="button" data-action="use-demo-login" data-account="${escapeHtml(account.account)}" data-password="${escapeHtml(account.password)}">Use</button></div>`)
+    .join("");
   const loginForm = (role, title, subtitle, accountLabel, accountType, accountPlaceholder, forgotRoute, signupLink = "") => `
     <section class="auth-layout">
       <div class="auth-brand-panel"><a class="brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><div class="auth-quote"><span class="quote-mark">${role === "parent" ? icon("users") : role === "admin" ? icon("shield") : icon("book")}</span><h2>${role === "parent" ? "A clearer view of your child's learning." : role === "admin" ? "The right tools for a well-run academy." : "Your next learning step starts here."}</h2><p>${role === "parent" ? "Stay connected to progress, classes, plans and family access." : role === "admin" ? "Manage academy operations from a dedicated staff workspace." : "Continue your courses, practise skills and get support when you need it."}</p></div><div class="auth-panel-footer">Demo sign-in for ${role === "admin" ? "academy staff" : role + "s"} · prototype only</div></div>
       <div class="auth-form-panel"><div class="auth-form-wrap"><a class="brand auth-mobile-brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><a class="back-link" href="#login">← Choose a portal</a><p class="eyebrow">${role === "parent" ? "PARENT PORTAL" : role === "admin" ? "STAFF PORTAL" : "STUDENT PORTAL"}</p><h1>${title}</h1><p class="auth-subtitle">${subtitle}</p>
-        <div class="sample-banner auth-demo-banner">${icon("help")}<span>Demo sign-in only. No password is checked and no account data is sent to a server.</span></div>
-        <form class="auth-form" data-form="login" data-role="${role}"><label>${accountLabel}<input type="${accountType}" name="account" placeholder="${accountPlaceholder}" autocomplete="${role === "student" ? "username" : "email"}" required></label><label>Password<span class="password-label"><a href="#${forgotRoute}">Forgot password?</a></span><input type="password" name="password" placeholder="Enter your password" autocomplete="current-password" required minlength="6"></label><label class="remember-row"><input type="checkbox" name="remember" checked><span>Keep me signed in on this device</span></label><button class="button button-primary button-full" type="submit">Sign in to ${role === "admin" ? "staff portal" : role + " portal"} ${icon("arrow")}</button></form>
-        ${signupLink}<p class="auth-legal">This is a UI prototype. Sign-in does not authenticate an identity or protect portal data.</p>
+        <form class="auth-form" data-form="login" data-role="${role}"><label>${accountLabel}<input type="${accountType}" name="account" placeholder="${accountPlaceholder}" autocomplete="${role === "student" ? "username" : "email"}" required></label><label>Password<span class="password-label"><a href="#${forgotRoute}">Forgot password?</a></span><input type="password" name="password" placeholder="Enter your password" autocomplete="current-password" required minlength="6"></label><label class="remember-row"><input type="checkbox" name="remember" checked><span>Keep me signed in for this browser session</span></label><p class="form-feedback auth-feedback" role="status" aria-live="polite"></p><button class="button button-primary button-full" type="submit">Sign in to ${role === "admin" ? "staff portal" : role + " portal"} ${icon("arrow")}</button></form>
+        <section class="demo-accounts" aria-label="Demo login accounts"><div class="demo-accounts-heading"><strong>Try a demo login</strong><small>These sample credentials work only in this prototype.</small></div>${demoAccountsFor(role === "admin" ? "staff" : role)}</section>
+        ${signupLink}<p class="auth-legal">Demo-only sign-in. No password or account data is sent to a server.</p>
       </div></div>
     </section>`;
   const recoveryForm = (role, label) => `
@@ -734,7 +748,7 @@ function renderAuth(route) {
       <div class="auth-brand-panel"><a class="brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><div class="auth-quote"><span class="quote-mark">${icon("lock")}</span><h2>Getting back on track starts with one step.</h2><p>We'll help you find your way back to your ${role === "staff" ? "staff" : role} portal.</p></div><div class="auth-panel-footer">Demo recovery only · no email is sent.</div></div>
       <div class="auth-form-panel"><div class="auth-form-wrap"><a class="brand auth-mobile-brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><a class="back-link" href="#${role === "staff" ? "staff" : role}-login">← Back to ${role} sign in</a><p class="eyebrow">${label} ACCOUNT RECOVERY</p><h1>Reset your password</h1><p class="auth-subtitle">Enter the email address linked to your ${role} account.</p>
         <form class="auth-form" data-form="forgot" data-role="${role}"><label>Email address<input type="email" name="email" placeholder="you@example.com" autocomplete="email" required></label><button class="button button-primary button-full" type="submit">Send reset link ${icon("arrow")}</button><p class="form-feedback" role="status" aria-live="polite"></p></form>
-        <p class="auth-legal">Prototype only — no email will be sent.</p>
+        <p class="auth-legal">Prototype only — no email will be sent and no password will be changed.</p>
       </div></div>
     </section>`;
   const authScreens = {
@@ -747,7 +761,7 @@ function renderAuth(route) {
             <div class="splash-pill"><span></span> YOUR PERSONAL LEARNING COMPANION</div>
             <h1>Learning that<br>moves <span>you forward.</span></h1>
             <p>Board-aligned lessons, a helpful AI tutor, and real teachers in your corner. Your next step starts here.</p>
-            <a class="button button-white" href="#login">Get started ${icon("arrow")}</a>
+            <div class="splash-actions"><a class="button button-white" href="#login">Sign in ${icon("arrow")}</a><a class="button button-splash-outline" href="#signup">Create family account</a></div>
             <div class="splash-trust"><span class="trust-avatars"><i>AS</i><i>MK</i><i>ZH</i></span><span>Built for your learning journey</span><span class="trust-separator">·</span><span>Grades 9–10</span></div>
           </div>
           <div class="splash-footer"><span>© 2026 EduPilot Academy</span><span>Learn with confidence.</span></div>
@@ -776,7 +790,7 @@ function renderAuth(route) {
             <a class="portal-choice-card" href="#parent-login">${icon("users")}<span><strong>Parent &amp; family portal</strong><small>Academy progress, billing, home learning, portfolio and exam pathways</small></span>${icon("arrow")}</a>
             <a class="portal-choice-card portal-choice-staff" href="#staff-login">${icon("shield")}<span><strong>Staff / admin portal</strong><small>Academy, content, finance and system operations</small></span>${icon("arrow")}</a>
           </div>
-          <p class="auth-legal">Demo portals only. Sign-in is simulated and does not connect to an authentication service.</p>
+          <p class="auth-switch">New to EduPilot? <a href="#signup">Create a parent or educator account</a></p><p class="auth-legal">Demo portals only. Sign-in is simulated and does not connect to an authentication service.</p>
         </div></div>
       </section>`,
     "home-login": loginForm("parent", "Parent sign in", "Manage Academy learning and your Home School family from one portal.", "Parent email address", "email", "you@example.com", "parent-forgot"),
@@ -1725,6 +1739,14 @@ function showDemoToast(message) {
 document.addEventListener("click", (event) => {
   const actionButton = event.target.closest("[data-action], [data-home-action], [data-parent-action]");
   const action = actionButton?.dataset.action;
+  if (action === "use-demo-login") {
+    const form = actionButton.closest(".auth-form-wrap")?.querySelector('form[data-form="login"]');
+    if (form) {
+      form.elements.account.value = actionButton.dataset.account ?? "";
+      form.elements.password.value = actionButton.dataset.password ?? "";
+      form.querySelector(".form-feedback").textContent = "Sample credentials filled in. Select Sign in to continue.";
+    }
+  }
   if (action === "open-menu") document.body.classList.add("menu-open");
   if (action === "close-menu") document.body.classList.remove("menu-open");
   if (action === "logout") {
@@ -2273,7 +2295,7 @@ document.addEventListener("submit", (event) => {
   }
   if (form.dataset.form === "forgot") {
     form.querySelector(".form-feedback").textContent =
-      "If an account uses this address, password reset instructions would be sent.";
+      "Demo confirmation only. No email was sent and no password was changed.";
     return;
   }
   if (form.dataset.form === "chat") {
@@ -2315,17 +2337,22 @@ document.addEventListener("submit", (event) => {
     return;
   }
   if (form.dataset.form === "login") {
-    const role = form.dataset.role;
-    const destination = role === "parent" ? "parent-dashboard"
-      : role === "admin" ? "academy-overview"
-        : "dashboard";
-    const area = role === "parent" ? "Parent portal"
-      : role === "admin" ? "Academy operations"
-        : "Student learning";
-    sessionStorage.setItem("edupilotRole", role);
-    sessionStorage.setItem("edupilotWorkspace", area);
-    lastWorkspaceArea = area;
-    window.location.hash = destination;
+    const portal = form.dataset.role === "admin" ? "staff" : form.dataset.role;
+    const loginData = new FormData(form);
+    const accountValue = String(loginData.get("account") ?? "").trim().toLowerCase();
+    const passwordValue = String(loginData.get("password") ?? "");
+    const demoAccount = demoAuthAccounts.find((entry) => entry.portal === portal
+      && (entry.account.toLowerCase() === accountValue || (portal === "student" && accountValue === "stu-1001"))
+      && entry.password === passwordValue);
+    const feedback = form.querySelector(".form-feedback");
+    if (!demoAccount) {
+      if (feedback) feedback.textContent = "Demo login not recognized. Use one of the sample accounts shown below.";
+      return;
+    }
+    sessionStorage.setItem("edupilotRole", demoAccount.role);
+    sessionStorage.setItem("edupilotWorkspace", demoAccount.workspace);
+    lastWorkspaceArea = demoAccount.workspace;
+    window.location.hash = demoAccount.route;
   }
 });
 
