@@ -1,0 +1,12 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Run EduPilot in browser",
+      "type": "shell",
+      "command": "Start-Process \"${workspaceFolder}\\index.html\"",
+      "inAgents": true,
+      "problemMatcher": []
+    }
+  ]
+}
