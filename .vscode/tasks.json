@@ -2,9 +2,26 @@
   "version": "2.0.0",
   "tasks": [
     {
+      "label": "Initialize EduPilot local database",
+      "type": "shell",
+      "command": "npm run db:init",
+      "inAgents": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "Start EduPilot local server",
+      "type": "shell",
+      "command": "npm start",
+      "inAgents": true,
+      "runOptions": {
+        "runOn": "worktreeCreated"
+      },
+      "problemMatcher": []
+    },
+    {
       "label": "Run EduPilot in browser",
       "type": "shell",
-      "command": "Start-Process \"${workspaceFolder}\\index.html\"",
+      "command": "Start-Process \"http://127.0.0.1:3000\"",
       "inAgents": true,
       "problemMatcher": []
     }

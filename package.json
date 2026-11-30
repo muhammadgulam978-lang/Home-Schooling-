@@ -1,0 +1,33 @@
+{
+  "name": "edupilot-local",
+  "version": "1.0.0",
+  "description": "EduPilot local production-like prototype with PostgreSQL, role access, manual billing, local realtime tutor, and browser UI.",
+  "main": "server.js",
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js",
+    "db:init": "node server.js --init-db",
+    "homeschool:init-db": "node homeschool-service/server.js --init-db",
+    "homeschool:start": "node homeschool-service/server.js",
+    "homeschool:admin:create": "node homeschool-service/manage-admin.js",
+    "test": "node --check app.js && node --check server.js && node --check homeschool-service/server.js && node --check homeschool-service/database.js && node --check homeschool-service/google-calendar.js && node --check homeschool-service/manage-admin.js && node --check homeschool-service/public/app.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "helmet": "^8.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.1",
+    "otplib": "^13.6.0",
+    "pg": "^8.23.1",
+    "qrcode": "^1.5.4",
+    "ws": "^8.23.0"
+  }
+}
