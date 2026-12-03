@@ -7,10 +7,15 @@
     "dev": "node server.js",
     "start": "node server.js",
     "db:init": "node server.js --init-db",
+    "admin:create": "node admin-bootstrap.js",
     "homeschool:init-db": "node homeschool-service/server.js --init-db",
     "homeschool:start": "node homeschool-service/server.js",
     "homeschool:admin:create": "node homeschool-service/manage-admin.js",
-    "test": "node --check app.js && node --check server.js && node --check homeschool-service/server.js && node --check homeschool-service/database.js && node --check homeschool-service/google-calendar.js && node --check homeschool-service/manage-admin.js && node --check homeschool-service/public/app.js"
+    "db:backup": "node database-backup.js backup",
+    "db:backup:list": "node database-backup.js list",
+    "db:backup:verify": "node database-backup.js verify",
+    "db:backup:restore": "node database-backup.js restore",
+    "test": "node --check app.js && node --check server.js && node --check academy-validation.js && node --check home-family-validation.js && node --check admin-application-validation.js && node --check clamav.js && node --check sms.js && node --check database-backup.js && node --check admin-bootstrap.js && node --check homeschool-service/server.js && node --check homeschool-service/database.js && node --check homeschool-service/google-calendar.js && node --check homeschool-service/manage-admin.js && node --check homeschool-service/public/app.js && node --test tests/academy-validation.test.js tests/admin-application-validation.test.js tests/admin-bootstrap.test.js tests/clamav.test.js tests/home-family-validation.test.js tests/jazzcash.test.js tests/planner-validation.test.js tests/sms.test.js"
   },
   "keywords": [],
   "author": "",

@@ -16,6 +16,21 @@ const rateLimit = require("express-rate-limit");
 const { generateSecret, generateSync, verifySync, generateURI } = require("otplib");
 const QRCode = require("qrcode");
 const nodemailer = require("nodemailer");
+const { isPlannerDate, isPlannerDateTime } = require("./planner-validation");
+const { normalizeRubricCriteria, sumRubricScores } = require("./academy-validation");
+const { normalizeHomeFamilyDetails } = require("./home-family-validation");
+const { normalizeAdminApplicationInput } = require("./admin-application-validation");
+const { scanUploadedFiles } = require("./clamav");
+const { sendSms } = require("./sms");
+const {
+  listBackups,
+  verifyBackup,
+} = require("./database-backup");
+const {
+  createJazzCashCheckout,
+  generateJazzCashTransactionRef,
+  verifyJazzCashCallback,
+} = require("./jazzcash");
 
 const port = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === "production";
@@ -29,6 +44,56 @@ const sessionCookieName = isProduction ? "__Host-edupilot_session" : "edupilot_s
 const aiApiUrl = String(process.env.AI_API_URL || "https://api.openai.com/v1/chat/completions").trim();
 const aiModel = String(process.env.AI_MODEL || "gpt-4o-mini").trim();
 const aiApiKey = String(process.env.AI_API_KEY || "").trim();
+const publicPlanOffers = [
+  {
+    id: "academy-core",
+    name: "Academy Core",
+    description: "Lessons, guided practice, and learning plans.",
+    amountPaisa: 150000,
+    currency: "PKR",
+    billingInterval: "monthly",
+  },
+  {
+    id: "live-learning",
+    name: "Live Learning",
+    description: "Small-group teacher-led sessions, subject to educator availability.",
+    amountPaisa: 500000,
+    currency: "PKR",
+    billingInterval: "monthly",
+  },
+  {
+    id: "family-home-school",
+    name: "Family Home School",
+    description: "Parent-managed planning, portfolios, and home-learning support.",
+    amountPaisa: 300000,
+    currency: "PKR",
+    billingInterval: "monthly",
+  },
+];
+const publicPlanOfferById = new Map(publicPlanOffers.map((offer) => [offer.id, offer]));
+const jazzcashPaymentInstructions = String(process.env.JAZZCASH_PAYMENT_INSTRUCTIONS || "").trim()
+  || "Local JazzCash sandbox checkout is unavailable until its credentials are configured. Contact Finance only about existing manually issued invoices; production checkout is disabled.";
+const contactEmailTo = String(process.env.CONTACT_EMAIL_TO || "").trim();
+const jazzcashCredentials = {
+  merchantId: String(process.env.JAZZCASH_MERCHANT_ID || "").trim(),
+  password: String(process.env.JAZZCASH_PASSWORD || "").trim(),
+  integritySalt: String(process.env.JAZZCASH_INTEGRITY_SALT || "").trim(),
+};
+const configuredJazzCashReturnUrl = String(process.env.JAZZCASH_RETURN_URL || "").trim();
+const jazzcashReturnUrl = configuredJazzCashReturnUrl
+  || `http://127.0.0.1:${port}/api/payments/jazzcash/return`;
+let jazzcashReturnUrlIsLocal = false;
+try {
+  const parsedJazzCashReturnUrl = new URL(jazzcashReturnUrl);
+  jazzcashReturnUrlIsLocal = parsedJazzCashReturnUrl.protocol === "http:"
+    && ["127.0.0.1", "localhost", "::1"].includes(parsedJazzCashReturnUrl.hostname)
+    && parsedJazzCashReturnUrl.pathname === "/api/payments/jazzcash/return";
+} catch {
+  jazzcashReturnUrlIsLocal = false;
+}
+const jazzcashCheckoutEnabled = !isProduction
+  && jazzcashReturnUrlIsLocal
+  && Object.values(jazzcashCredentials).every(Boolean);
 
 function loadEducatorPiiEncryptionKey() {
   const configured = String(process.env.EDUCATOR_PII_ENCRYPTION_KEY || "").trim();
@@ -180,6 +245,12 @@ app.use("/api/tutor/messages", rateLimit({
   standardHeaders: "draft-7",
   legacyHeaders: false,
 }));
+const notificationSendLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+});
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tenants (
@@ -226,12 +297,14 @@ CREATE TABLE IF NOT EXISTS app_state (
 CREATE TABLE IF NOT EXISTS student_reward_accounts (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
-  xp BIGINT NOT NULL DEFAULT 240 CHECK (xp >= 0),
-  coins BIGINT NOT NULL DEFAULT 45 CHECK (coins >= 0),
+  xp BIGINT NOT NULL DEFAULT 0 CHECK (xp >= 0),
+  coins BIGINT NOT NULL DEFAULT 0 CHECK (coins >= 0),
   leaderboard_opt_in BOOLEAN NOT NULL DEFAULT FALSE,
+  active_cosmetic TEXT NOT NULL DEFAULT 'none',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE student_reward_accounts ADD COLUMN IF NOT EXISTS active_cosmetic TEXT NOT NULL DEFAULT 'none';
 CREATE TABLE IF NOT EXISTS student_reward_events (
   id UUID PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
@@ -246,6 +319,18 @@ CREATE TABLE IF NOT EXISTS student_reward_events (
 );
 CREATE INDEX IF NOT EXISTS idx_student_reward_events_user
   ON student_reward_events(user_id,created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_student_reward_accounts_leaderboard
+  ON student_reward_accounts(tenant_id,xp DESC) WHERE leaderboard_opt_in;
+WITH removed_starter_balances AS (
+  DELETE FROM student_reward_events
+  WHERE event_key='starter-balance' AND event_type='starter_balance'
+    AND details->>'label'='Sample starter balance'
+  RETURNING user_id,tenant_id,xp_delta,coin_delta
+)
+UPDATE student_reward_accounts a
+SET xp=GREATEST(0,a.xp-r.xp_delta),coins=GREATEST(0,a.coins-r.coin_delta),updated_at=NOW()
+FROM removed_starter_balances r
+WHERE a.user_id=r.user_id AND a.tenant_id=r.tenant_id;
 CREATE TABLE IF NOT EXISTS student_reward_challenge_progress (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
@@ -270,10 +355,27 @@ CREATE TABLE IF NOT EXISTS invoices (
   user_id INTEGER NOT NULL REFERENCES users(id),
   tenant_id INTEGER NOT NULL DEFAULT 1,
   plan TEXT NOT NULL,
+  plan_code TEXT,
   amount_paisa INTEGER NOT NULL CHECK (amount_paisa >= 0),
   currency TEXT NOT NULL DEFAULT 'PKR',
-  status TEXT NOT NULL CHECK (status IN ('pending_manual','paid_manual','refunded','cancelled','void')),
+  status TEXT NOT NULL CHECK (status IN ('pending_manual','pending_online','paid_manual','paid_online','failed_online','refunded','cancelled','void')),
   manual_reference TEXT,
+  payment_reference TEXT,
+  provider_transaction_ref TEXT,
+  provider_response_code TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS plan_subscriptions (
+  id SERIAL PRIMARY KEY,
+  invoice_id INTEGER NOT NULL UNIQUE REFERENCES invoices(id),
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  plan_code TEXT NOT NULL,
+  plan TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active','cancelled','expired')),
+  starts_at TIMESTAMPTZ NOT NULL,
+  ends_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -333,6 +435,34 @@ CREATE TABLE IF NOT EXISTS public_curriculum_references (
   sort_order INTEGER NOT NULL,
   verified_on DATE NOT NULL
 );
+CREATE TABLE IF NOT EXISTS public_site_pages (
+  slug TEXT PRIMARY KEY CHECK (slug IN ('public-about','public-pricing','public-contact')),
+  title TEXT NOT NULL,
+  intro TEXT NOT NULL,
+  cards JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS public_inquiries (
+  id UUID PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  topic TEXT NOT NULL CHECK (topic IN ('Programs','Curriculum','Family learning','Educator workspace')),
+  message TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new','reviewed','archived')),
+  reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS public_inquiry_email_deliveries (
+  id SERIAL PRIMARY KEY,
+  inquiry_id UUID NOT NULL REFERENCES public_inquiries(id) ON DELETE CASCADE,
+  status TEXT NOT NULL CHECK (status IN ('sent','not_configured','failed')),
+  provider_reference TEXT,
+  attempted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_public_inquiries_status_created
+  ON public_inquiries(status, created_at DESC);
 CREATE TABLE IF NOT EXISTS learning_lessons (
   id UUID PRIMARY KEY,
   course_id UUID NOT NULL REFERENCES learning_courses(id) ON DELETE CASCADE,
@@ -343,11 +473,23 @@ CREATE TABLE IF NOT EXISTS learning_lessons (
   content TEXT NOT NULL,
   objectives JSONB NOT NULL DEFAULT '[]'::jsonb,
   estimated_minutes INTEGER NOT NULL DEFAULT 10 CHECK (estimated_minutes BETWEEN 1 AND 240),
+  source_label TEXT NOT NULL DEFAULT '',
+  source_url TEXT NOT NULL DEFAULT '',
+  source_edition TEXT NOT NULL DEFAULT '',
+  source_page TEXT NOT NULL DEFAULT '',
+  license_reference TEXT NOT NULL DEFAULT '',
+  provenance_note TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','published','archived')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (course_id, sequence_number)
 );
+ALTER TABLE learning_lessons ADD COLUMN IF NOT EXISTS source_label TEXT NOT NULL DEFAULT '';
+ALTER TABLE learning_lessons ADD COLUMN IF NOT EXISTS source_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE learning_lessons ADD COLUMN IF NOT EXISTS source_edition TEXT NOT NULL DEFAULT '';
+ALTER TABLE learning_lessons ADD COLUMN IF NOT EXISTS source_page TEXT NOT NULL DEFAULT '';
+ALTER TABLE learning_lessons ADD COLUMN IF NOT EXISTS license_reference TEXT NOT NULL DEFAULT '';
+ALTER TABLE learning_lessons ADD COLUMN IF NOT EXISTS provenance_note TEXT NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS learning_course_staff (
   course_id UUID NOT NULL REFERENCES learning_courses(id) ON DELETE CASCADE,
   staff_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -387,6 +529,67 @@ CREATE TABLE IF NOT EXISTS learning_assessments (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   published_at TIMESTAMPTZ
 );
+CREATE TABLE IF NOT EXISTS learning_curriculum_objectives (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  board TEXT NOT NULL CHECK (length(board) BETWEEN 1 AND 120),
+  grade TEXT NOT NULL CHECK (length(grade) BETWEEN 1 AND 60),
+  subject TEXT NOT NULL CHECK (length(subject) BETWEEN 1 AND 120),
+  topic TEXT NOT NULL DEFAULT '',
+  objective TEXT NOT NULL CHECK (length(objective) BETWEEN 1 AND 1000),
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','in_review','approved','rejected')),
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  assigned_reviewer INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  reviewer_note TEXT NOT NULL DEFAULT '',
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_learning_curriculum_objectives_tenant_status
+  ON learning_curriculum_objectives(tenant_id,status,created_at DESC);
+CREATE TABLE IF NOT EXISTS learning_question_bank (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  objective_id UUID NOT NULL REFERENCES learning_curriculum_objectives(id),
+  prompt TEXT NOT NULL CHECK (length(prompt) BETWEEN 1 AND 1000),
+  choices JSONB NOT NULL CHECK (jsonb_typeof(choices)='array'),
+  answer_index INTEGER NOT NULL CHECK (answer_index >= 0),
+  explanation TEXT NOT NULL DEFAULT '',
+  source_reference TEXT NOT NULL DEFAULT '',
+  difficulty TEXT NOT NULL DEFAULT 'standard' CHECK (difficulty IN ('introductory','standard','advanced')),
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','in_review','approved','rejected')),
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  assigned_reviewer INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  reviewer_note TEXT NOT NULL DEFAULT '',
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_learning_question_bank_tenant_status
+  ON learning_question_bank(tenant_id,status,created_at DESC);
+CREATE TABLE IF NOT EXISTS learning_assessment_blueprints (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  course_id UUID NOT NULL REFERENCES learning_courses(id) ON DELETE CASCADE,
+  title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 180),
+  kind TEXT NOT NULL CHECK (kind IN ('practice','assessment')),
+  question_ids UUID[] NOT NULL CHECK (cardinality(question_ids) BETWEEN 1 AND 50),
+  version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','in_review','approved','rejected','published')),
+  assigned_reviewer INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  reviewer_note TEXT NOT NULL DEFAULT '',
+  release_note TEXT NOT NULL DEFAULT '',
+  assessment_id UUID REFERENCES learning_assessments(id) ON DELETE SET NULL,
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_learning_assessment_blueprints_tenant_status
+  ON learning_assessment_blueprints(tenant_id,status,created_at DESC);
 CREATE TABLE IF NOT EXISTS learning_assessment_attempts (
   id UUID PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
@@ -401,6 +604,43 @@ CREATE TABLE IF NOT EXISTS learning_assessment_attempts (
   reviewed_at TIMESTAMPTZ,
   submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE TABLE IF NOT EXISTS learning_study_plan_items (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  learner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  course_id UUID REFERENCES learning_courses(id) ON DELETE SET NULL,
+  lesson_id UUID REFERENCES learning_lessons(id) ON DELETE SET NULL,
+  title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 180),
+  planned_for DATE NOT NULL DEFAULT CURRENT_DATE,
+  planned_minutes INTEGER NOT NULL CHECK (planned_minutes BETWEEN 5 AND 240),
+  status TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned','completed')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_learning_study_plan_learner_date
+  ON learning_study_plan_items(tenant_id,learner_id,planned_for,id);
+CREATE TABLE IF NOT EXISTS learning_result_review_requests (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  attempt_id UUID NOT NULL REFERENCES learning_assessment_attempts(id) ON DELETE CASCADE,
+  learner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  requested_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  assigned_to INTEGER NOT NULL REFERENCES users(id),
+  reason TEXT NOT NULL CHECK (reason IN ('score_or_answer','question_unclear','feedback_explanation','other')),
+  details TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','no_change','score_updated','declined')),
+  reviewer_response TEXT NOT NULL DEFAULT '',
+  reviewed_score INTEGER CHECK (reviewed_score BETWEEN 0 AND 100),
+  reviewed_by INTEGER REFERENCES users(id),
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_learning_review_requests_pending_attempt
+  ON learning_result_review_requests(attempt_id) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS idx_learning_review_requests_assignee
+  ON learning_result_review_requests(tenant_id,assigned_to,status,created_at DESC);
 CREATE TABLE IF NOT EXISTS learning_objective_evidence (
   id BIGSERIAL PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
@@ -474,8 +714,74 @@ CREATE TABLE IF NOT EXISTS family_links (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (guardian_id, learner_id)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_family_links_tenant_guardian_learner
+  ON family_links(tenant_id,guardian_id,learner_id);
 CREATE INDEX IF NOT EXISTS idx_family_links_guardian
   ON family_links(tenant_id, guardian_id, created_at DESC) WHERE revoked_at IS NULL;
+CREATE TABLE IF NOT EXISTS family_planner_routines (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  learner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 120),
+  category TEXT NOT NULL,
+  weekdays SMALLINT[] NOT NULL CHECK (cardinality(weekdays) > 0),
+  time_of_day TIME NOT NULL,
+  duration_minutes INTEGER NOT NULL CHECK (duration_minutes BETWEEN 5 AND 480),
+  support_note TEXT NOT NULL DEFAULT '',
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_family_planner_routines_owner
+  ON family_planner_routines(tenant_id,user_id,is_active,created_at DESC);
+CREATE TABLE IF NOT EXISTS family_planner_goals (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  learner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 120),
+  category TEXT NOT NULL,
+  target TEXT NOT NULL CHECK (length(target) BETWEEN 1 AND 240),
+  review_date DATE,
+  support_note TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','completed','paused')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_family_planner_goals_owner
+  ON family_planner_goals(tenant_id,user_id,status,created_at DESC);
+CREATE TABLE IF NOT EXISTS family_planner_expenses (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  learner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 120),
+  category TEXT NOT NULL,
+  amount_paisa INTEGER NOT NULL CHECK (amount_paisa >= 0),
+  currency TEXT NOT NULL DEFAULT 'PKR' CHECK (currency = 'PKR'),
+  expense_date DATE NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_family_planner_expenses_owner
+  ON family_planner_expenses(tenant_id,user_id,expense_date DESC);
+CREATE TABLE IF NOT EXISTS family_planner_activities (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  learner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 120),
+  category TEXT NOT NULL,
+  starts_at TIMESTAMPTZ NOT NULL,
+  duration_minutes INTEGER NOT NULL CHECK (duration_minutes BETWEEN 5 AND 480),
+  note TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned','completed','cancelled')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_family_planner_activities_owner
+  ON family_planner_activities(tenant_id,user_id,starts_at DESC);
 CREATE TABLE IF NOT EXISTS live_classes (
   id UUID PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
@@ -593,8 +899,73 @@ CREATE TABLE IF NOT EXISTS uploads (
   stored_name TEXT NOT NULL,
   mime_type TEXT NOT NULL,
   size_bytes INTEGER NOT NULL,
+  scan_status TEXT NOT NULL DEFAULT 'unscanned',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE TABLE IF NOT EXISTS content_intake_items (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  upload_id INTEGER NOT NULL REFERENCES uploads(id),
+  board TEXT NOT NULL,
+  grade TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  chapter_edition TEXT NOT NULL,
+  license_reference TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending_review'
+    CHECK (status IN ('pending_review','approved','rejected','revision_requested')),
+  reviewer_id INTEGER REFERENCES users(id),
+  reviewer_note TEXT NOT NULL DEFAULT '',
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_content_intake_tenant_status
+  ON content_intake_items(tenant_id,status,created_at DESC);
+CREATE TABLE IF NOT EXISTS academy_operation_records (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  route TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  visibility TEXT NOT NULL CHECK (visibility IN ('account','tenant')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  deleted_at TIMESTAMPTZ
+);
+ALTER TABLE academy_operation_records ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE academy_operation_records ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_academy_operations_tenant_route
+  ON academy_operation_records(tenant_id,route,created_at DESC);
+CREATE TABLE IF NOT EXISTS academy_operation_reviews (
+  id UUID PRIMARY KEY,
+  record_id UUID NOT NULL REFERENCES academy_operation_records(id) ON DELETE CASCADE,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  reviewer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  decision TEXT NOT NULL CHECK (decision IN ('finalize','request_changes','remove')),
+  note TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 2000),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_academy_operation_reviews_record
+  ON academy_operation_reviews(record_id,created_at,id);
+CREATE TABLE IF NOT EXISTS home_school_legacy_records (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('assignment','exam')),
+  learner_name TEXT NOT NULL,
+  title TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  event_date DATE,
+  status TEXT NOT NULL DEFAULT 'planned'
+    CHECK (status IN ('planned','submitted','completed','reviewed')),
+  details JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_home_school_legacy_owner
+  ON home_school_legacy_records(tenant_id,owner_id,kind,created_at DESC);
 CREATE TABLE IF NOT EXISTS schoolwork_items (
   id UUID PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
@@ -606,10 +977,12 @@ CREATE TABLE IF NOT EXISTS schoolwork_items (
   starts_at TIMESTAMPTZ,
   due_at TIMESTAMPTZ NOT NULL,
   max_score INTEGER NOT NULL CHECK (max_score BETWEEN 1 AND 1000),
+  rubric_criteria JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(rubric_criteria)='array'),
   status TEXT NOT NULL DEFAULT 'published' CHECK (status IN ('published','archived')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CHECK ((kind='assignment' AND starts_at IS NULL) OR (kind='exam' AND starts_at IS NOT NULL))
 );
+ALTER TABLE schoolwork_items ADD COLUMN IF NOT EXISTS rubric_criteria JSONB NOT NULL DEFAULT '[]'::jsonb;
 CREATE INDEX IF NOT EXISTS idx_schoolwork_items_course
   ON schoolwork_items(tenant_id,course_id,kind,due_at);
 CREATE TABLE IF NOT EXISTS schoolwork_recipients (
@@ -629,6 +1002,7 @@ CREATE TABLE IF NOT EXISTS schoolwork_submissions (
   response_text TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'submitted' CHECK (status IN ('submitted','needs_revision','graded')),
   score INTEGER CHECK (score IS NULL OR score BETWEEN 0 AND 1000),
+  rubric_scores JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(rubric_scores)='array'),
   feedback TEXT,
   reviewed_by INTEGER REFERENCES users(id),
   reviewed_at TIMESTAMPTZ,
@@ -639,6 +1013,7 @@ CREATE TABLE IF NOT EXISTS schoolwork_submissions (
   CHECK ((status='graded' AND score IS NOT NULL AND reviewed_by IS NOT NULL)
       OR (status<>'graded' AND score IS NULL))
 );
+ALTER TABLE schoolwork_submissions ADD COLUMN IF NOT EXISTS rubric_scores JSONB NOT NULL DEFAULT '[]'::jsonb;
 CREATE INDEX IF NOT EXISTS idx_schoolwork_submissions_latest
   ON schoolwork_submissions(item_id,learner_id,submission_number DESC);
 CREATE TABLE IF NOT EXISTS schoolwork_submission_files (
@@ -648,6 +1023,65 @@ CREATE TABLE IF NOT EXISTS schoolwork_submission_files (
 );
 CREATE INDEX IF NOT EXISTS idx_schoolwork_submission_files_submission
   ON schoolwork_submission_files(submission_id);
+CREATE TABLE IF NOT EXISTS home_school_family_records (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  guardian_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  learner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_by INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  assigned_to INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('profile','academic_plan','material','reward','library','portfolio_activity','tutor_request','competition_entry','experiential_project')),
+  title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 180),
+  details JSONB NOT NULL CHECK (jsonb_typeof(details)='object'),
+  status TEXT NOT NULL DEFAULT 'submitted' CHECK (status IN ('draft','submitted','in_review','revision_requested','responded','finalized','closed')),
+  deleted_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (tenant_id,guardian_id,learner_id)
+    REFERENCES family_links(tenant_id,guardian_id,learner_id)
+);
+ALTER TABLE home_school_family_records ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id) ON DELETE CASCADE;
+UPDATE home_school_family_records SET created_by=guardian_id WHERE created_by IS NULL;
+ALTER TABLE home_school_family_records ALTER COLUMN created_by SET NOT NULL;
+ALTER TABLE home_school_family_records ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+ALTER TABLE home_school_family_records DROP CONSTRAINT IF EXISTS home_school_family_records_kind_check;
+ALTER TABLE home_school_family_records ADD CONSTRAINT home_school_family_records_kind_check
+  CHECK (kind IN ('profile','academic_plan','material','reward','library','portfolio_activity','tutor_request','competition_entry','experiential_project'));
+ALTER TABLE home_school_family_records DROP CONSTRAINT IF EXISTS home_school_family_records_status_check;
+ALTER TABLE home_school_family_records ADD CONSTRAINT home_school_family_records_status_check
+  CHECK (status IN ('draft','submitted','in_review','revision_requested','responded','finalized','closed'));
+CREATE INDEX IF NOT EXISTS idx_home_school_family_records_guardian
+  ON home_school_family_records(tenant_id,guardian_id,kind,updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_home_school_family_records_learner
+  ON home_school_family_records(tenant_id,learner_id,status,updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_home_school_family_records_assigned
+  ON home_school_family_records(tenant_id,assigned_to,status,updated_at DESC);
+CREATE TABLE IF NOT EXISTS home_school_family_record_files (
+  record_id UUID NOT NULL REFERENCES home_school_family_records(id) ON DELETE CASCADE,
+  upload_id INTEGER NOT NULL UNIQUE REFERENCES uploads(id) ON DELETE CASCADE,
+  PRIMARY KEY (record_id,upload_id)
+);
+CREATE TABLE IF NOT EXISTS home_school_family_record_messages (
+  id UUID PRIMARY KEY,
+  record_id UUID NOT NULL REFERENCES home_school_family_records(id) ON DELETE CASCADE,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  message TEXT NOT NULL CHECK (length(message) BETWEEN 1 AND 4000),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_home_school_family_record_messages_record
+  ON home_school_family_record_messages(record_id,created_at,id);
+CREATE TABLE IF NOT EXISTS home_school_family_record_reviews (
+  id UUID PRIMARY KEY,
+  record_id UUID NOT NULL REFERENCES home_school_family_records(id) ON DELETE CASCADE,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  reviewer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  decision TEXT NOT NULL CHECK (decision IN ('request_changes','finalize')),
+  note TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 2000),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_home_school_family_record_reviews_record
+  ON home_school_family_record_reviews(record_id,created_at,id);
 CREATE TABLE IF NOT EXISTS educator_applications (
   id UUID PRIMARY KEY,
   user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
@@ -721,6 +1155,34 @@ CREATE TABLE IF NOT EXISTS family_account_verification_codes (
   resend_window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (application_id,channel)
+);
+CREATE TABLE IF NOT EXISTS admin_applications (
+  id UUID PRIMARY KEY,
+  user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  organization_name TEXT NOT NULL,
+  profile_photo_upload_id INTEGER NOT NULL REFERENCES uploads(id),
+  identity_document_upload_id INTEGER NOT NULL REFERENCES uploads(id),
+  authorization_document_upload_id INTEGER NOT NULL REFERENCES uploads(id),
+  tenant_id INTEGER REFERENCES tenants(id),
+  status TEXT NOT NULL DEFAULT 'pending_verification'
+    CHECK (status IN ('pending_verification','pending_review','approved','rejected')),
+  review_note TEXT,
+  reviewed_by INTEGER REFERENCES users(id),
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_admin_applications_review
+  ON admin_applications(status,created_at DESC);
+CREATE TABLE IF NOT EXISTS admin_application_verification_codes (
+  application_id UUID PRIMARY KEY REFERENCES admin_applications(id) ON DELETE CASCADE,
+  code_hash TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  verified_at TIMESTAMPTZ,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  resend_count INTEGER NOT NULL DEFAULT 0,
+  resend_window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE TABLE IF NOT EXISTS exam_attempts (
   id SERIAL PRIMARY KEY,
@@ -822,6 +1284,15 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
     ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS account_approval_status TEXT NOT NULL DEFAULT 'approved';
     ALTER TABLE users ADD COLUMN IF NOT EXISTS educator_approval_status TEXT NOT NULL DEFAULT 'approved';
+    ALTER TABLE invoices ADD COLUMN IF NOT EXISTS plan_code TEXT;
+    ALTER TABLE invoices ADD COLUMN IF NOT EXISTS payment_reference TEXT;
+    ALTER TABLE invoices ADD COLUMN IF NOT EXISTS provider_transaction_ref TEXT;
+    ALTER TABLE invoices ADD COLUMN IF NOT EXISTS provider_response_code TEXT;
+    ALTER TABLE invoices DROP CONSTRAINT IF EXISTS invoices_status_check;
+    ALTER TABLE invoices ADD CONSTRAINT invoices_status_check
+      CHECK (status IN ('pending_manual','pending_online','paid_manual','paid_online','failed_online','refunded','cancelled','void'));
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_provider_transaction_ref
+      ON invoices(provider_transaction_ref) WHERE provider_transaction_ref IS NOT NULL;
     ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS active_role TEXT;
     ALTER TABLE educator_applications ADD COLUMN IF NOT EXISTS educator_id_upload_id INTEGER REFERENCES uploads(id);
     ALTER TABLE educator_applications ADD COLUMN IF NOT EXISTS profile_photo_upload_id INTEGER REFERENCES uploads(id);
@@ -839,6 +1310,7 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
     ALTER TABLE educator_applications ALTER COLUMN qualification_upload_id DROP NOT NULL;
     ALTER TABLE educator_applications ADD COLUMN IF NOT EXISTS educator_id_upload_id INTEGER REFERENCES uploads(id);
     ALTER TABLE uploads ADD COLUMN IF NOT EXISTS tenant_id INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE uploads ADD COLUMN IF NOT EXISTS scan_status TEXT NOT NULL DEFAULT 'unscanned';
     UPDATE invoices i SET tenant_id=u.tenant_id
     FROM users u WHERE i.user_id=u.id AND i.tenant_id IS DISTINCT FROM u.tenant_id;
     INSERT INTO tenants(id,name)
@@ -1322,6 +1794,58 @@ function requireRole(...roles) {
   };
 }
 
+async function accountHasPlanEntitlement(user, planCode) {
+  const result = await pool.query(
+    `SELECT EXISTS (
+       SELECT 1
+       FROM plan_subscriptions s
+       WHERE s.tenant_id=$1 AND s.plan_code=$2 AND s.status='active'
+         AND s.starts_at<=NOW() AND s.ends_at>NOW()
+         AND (
+           s.user_id=$3
+           OR ($4='student' AND EXISTS (
+             SELECT 1 FROM family_links f
+             WHERE f.tenant_id=$1 AND f.guardian_id=s.user_id AND f.learner_id=$3
+               AND f.revoked_at IS NULL
+           ))
+     ) AS entitled`,
+    [user.tenant_id, planCode, user.id, user.role],
+  );
+  return result.rows[0].entitled;
+}
+
+function requirePlanEntitlement(planCode) {
+  return async (req, res, next) => {
+    if (!["parent", "student"].includes(req.user.role)) return next();
+    if (await accountHasPlanEntitlement(req.user, planCode)) return next();
+    return res.status(403).json({
+      error: `An active ${publicPlanOfferById.get(planCode)?.name ?? "subscription"} plan is required for this feature.`,
+      code: "plan_required",
+      planCode,
+    });
+  };
+}
+
+const familyPlannerRoutineCategories = new Set(["Learning", "Reading", "Movement", "Break", "Family time", "Other"]);
+const familyPlannerGoalCategories = new Set(["Study hours", "Lesson completion", "Homework", "Reading", "Offline activity", "Wellbeing"]);
+const familyPlannerExpenseCategories = new Set(["Books and materials", "Tutor", "Trips and transport", "Activities", "Other"]);
+const familyPlannerActivityCategories = new Set(["Learning", "Reading", "Movement", "Creative", "Family", "Other"]);
+
+function plannerText(value, maximum) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return text && text.length <= maximum && !/[\u0000-\u001f\u007f]/.test(text) ? text : "";
+}
+
+async function validateFamilyPlannerLearner(req, learnerId) {
+  if (learnerId === null) return true;
+  const result = await pool.query(
+    `SELECT 1 FROM family_links
+     WHERE tenant_id=$1 AND guardian_id=$2 AND learner_id=$3 AND revoked_at IS NULL`,
+    [req.user.tenant_id, req.user.id, learnerId],
+  );
+  return result.rowCount > 0;
+}
+
 async function audit(context, action, targetType = null, targetId = null, metadata = {}) {
   const actor = context.user || context;
   await pool.query(
@@ -1349,6 +1873,11 @@ function broadcast(event) {
     if (tenantId != null && Number(tenantId) !== user.tenant_id) continue;
     if (client.readyState === WebSocket.OPEN) client.send(payload);
   }
+}
+
+function broadcastStudentRewardChange(user) {
+  broadcast({ type: "student-rewards-updated", userId: user.id });
+  broadcast({ type: "student-leaderboard-updated", tenantId: user.tenant_id });
 }
 
 const liveRoomStartTimes = new Map();
@@ -1469,6 +1998,16 @@ async function sendNotificationEmail(to, subject, text) {
   return { provider: "smtp", status: "sent", messageId: result.messageId };
 }
 
+async function sendNotificationSms(to, message) {
+  return sendSms({
+    url: process.env.SMS_API_URL,
+    apiKey: process.env.SMS_API_KEY,
+    from: process.env.SMS_FROM,
+    to,
+    message,
+  });
+}
+
 function hashEducatorOtp(applicationId, channel, code) {
   return crypto.createHmac("sha256", jwtSecret)
     .update(`${applicationId}:${channel}:${code}`)
@@ -1503,27 +2042,8 @@ async function deliverEducatorOtp(application, channel, code, accountType = "edu
     } else {
       delivery = { provider: "local-terminal", status: "logged" };
     }
-  } else if (process.env.SMS_API_URL) {
-    const url = new URL(process.env.SMS_API_URL);
-    const isLoopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-    if (!["https:", ...(isLoopback ? ["http:"] : [])].includes(url.protocol)
-        || url.username || url.password || !process.env.SMS_API_KEY) {
-      throw new Error("SMS_API_URL must be HTTPS (or loopback HTTP) and SMS_API_KEY must be configured.");
-    }
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.SMS_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        to: destination,
-        from: process.env.SMS_FROM || undefined,
-        message,
-      }),
-    });
-    if (!response.ok) throw new Error(`SMS provider returned HTTP ${response.status}.`);
-    delivery = { provider: "sms-api", status: "sent" };
+  } else if (process.env.SMS_API_URL && process.env.SMS_API_KEY) {
+    delivery = await sendNotificationSms(destination, message);
   } else if (isProduction) {
     throw new Error("Phone verification is unavailable. Configure the SMS provider for this server.");
   } else {
@@ -1927,6 +2447,475 @@ app.post("/api/auth/account-applications/:applicationId/resend", async (req, res
   }
 });
 
+app.post("/api/auth/admin-applications", upload.fields([
+  { name: "profilePhoto", maxCount: 1 },
+  { name: "identityDocument", maxCount: 1 },
+  { name: "authorizationDocument", maxCount: 1 },
+]), scanUploadedFiles, async (req, res) => {
+  const filesByName = req.files || {};
+  const profilePhoto = filesByName.profilePhoto?.[0];
+  const identityDocument = filesByName.identityDocument?.[0];
+  const authorizationDocument = filesByName.authorizationDocument?.[0];
+  const files = [profilePhoto, identityDocument, authorizationDocument].filter(Boolean);
+  const discardFiles = () => files.forEach((file) => fs.rmSync(file.path, { force: true }));
+  const input = normalizeAdminApplicationInput({
+    name: req.body.name,
+    email: req.body.email,
+    password: req.body.password,
+    organizationName: req.body.organizationName,
+    termsAccepted: req.body.termsAccepted === "true",
+  });
+  if (!input) {
+    discardFiles();
+    return res.status(400).json({
+      error: "Enter your name, valid email, password with at least 12 characters (72 UTF-8 bytes maximum), organization, and accept the Terms and Privacy Policy.",
+    });
+  }
+  const { name, email, password, organizationName } = input;
+  if (!profilePhoto || !identityDocument || !authorizationDocument) {
+    discardFiles();
+    return res.status(400).json({ error: "Upload a profile photo, government ID, and organization authorization document." });
+  }
+  let validFiles = false;
+  try {
+    const validPhoto = ["image/jpeg", "image/png"].includes(profilePhoto.mimetype)
+      && [".jpg", ".jpeg", ".png"].includes(path.extname(profilePhoto.originalname).toLowerCase())
+      && isAcceptedEducatorDocument(profilePhoto);
+    validFiles = validPhoto
+      && isAcceptedEducatorDocument(identityDocument)
+      && isAcceptedEducatorDocument(authorizationDocument);
+  } catch (error) {
+    discardFiles();
+    throw error;
+  }
+  if (!validFiles) {
+    discardFiles();
+    return res.status(400).json({
+      error: "Use a valid JPG or PNG profile photo and PDF, JPG, or PNG files for both documents.",
+    });
+  }
+
+  let existing;
+  try {
+    existing = await pool.query(
+      `SELECT a.id AS application_id,a.status,u.email,u.role
+       FROM users u LEFT JOIN admin_applications a ON a.user_id=u.id
+       WHERE lower(u.email)=lower($1)`,
+      [email],
+    );
+  } catch (error) {
+    discardFiles();
+    throw error;
+  }
+  if (existing.rowCount) {
+    discardFiles();
+    const pending = existing.rows[0];
+    if (pending.role === "admin" && pending.status === "pending_verification" && pending.application_id) {
+      return res.json({
+        applicationId: pending.application_id,
+        status: pending.status,
+        email: pending.email,
+        existing: true,
+        message: "An email verification is already pending for this address. Enter the code or resend it.",
+      });
+    }
+    if (pending.role === "admin" && pending.status === "pending_review" && pending.application_id) {
+      return res.json({
+        applicationId: pending.application_id,
+        status: pending.status,
+        email: pending.email,
+        existing: true,
+        message: "Your verified application is awaiting Super Admin review.",
+      });
+    }
+    return res.status(409).json({ error: "An account with this email already exists." });
+  }
+
+  let reviewer;
+  try {
+    reviewer = await pool.query(
+      `SELECT 1 FROM users
+       WHERE role='system' AND account_approval_status='approved'
+         AND ($1::boolean=false OR is_demo=false)
+       LIMIT 1`,
+      [isProduction],
+    );
+  } catch (error) {
+    discardFiles();
+    throw error;
+  }
+  if (!reviewer.rowCount) {
+    discardFiles();
+    return res.status(503).json({ error: "Admin applications are unavailable until the Super Admin account is provisioned." });
+  }
+
+  const applicationId = crypto.randomUUID();
+  const emailCode = createEducatorOtp();
+  let client;
+  let transactionStarted = false;
+  let user;
+  try {
+    client = await pool.connect();
+    const passwordHash = await bcrypt.hash(password, 12);
+    await client.query("BEGIN");
+    transactionStarted = true;
+    const createdUser = await client.query(
+      `INSERT INTO users(name,email,password_hash,role,tenant_id,is_demo,terms_accepted_at,account_approval_status)
+       VALUES ($1,$2,$3,'admin',1,false,NOW(),'pending_verification')
+       RETURNING id,name,email,role,tenant_id`,
+      [name, email, passwordHash],
+    );
+    user = createdUser.rows[0];
+    const saveUpload = async (file) => {
+      const result = await client.query(
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+         VALUES ($1,1,$2,$3,$4,$5,$6) RETURNING id`,
+        [user.id, file.originalname, file.filename, file.mimetype, file.size, file.scanStatus],
+      );
+      return result.rows[0].id;
+    };
+    const profilePhotoUploadId = await saveUpload(profilePhoto);
+    const identityDocumentUploadId = await saveUpload(identityDocument);
+    const authorizationDocumentUploadId = await saveUpload(authorizationDocument);
+    await client.query(
+      `INSERT INTO admin_applications(
+         id,user_id,organization_name,profile_photo_upload_id,
+         identity_document_upload_id,authorization_document_upload_id
+       ) VALUES ($1,$2,$3,$4,$5,$6)`,
+      [applicationId, user.id, organizationName, profilePhotoUploadId, identityDocumentUploadId, authorizationDocumentUploadId],
+    );
+    await client.query(
+      `INSERT INTO admin_application_verification_codes(application_id,code_hash,expires_at)
+       VALUES ($1,$2,NOW()+INTERVAL '10 minutes')`,
+      [applicationId, hashEducatorOtp(applicationId, "email", emailCode)],
+    );
+    await client.query("COMMIT");
+    transactionStarted = false;
+  } catch (error) {
+    discardFiles();
+    if (client && transactionStarted) await client.query("ROLLBACK");
+    if (error.code === "23505") return res.status(409).json({ error: "An account with this email already exists." });
+    throw error;
+  } finally {
+    if (client) client.release();
+  }
+  await audit({ user }, "admin.application.create", "admin_application", applicationId);
+  let delivery;
+  try {
+    delivery = await deliverEducatorOtp({ id: applicationId, email }, "email", emailCode, "admin");
+  } catch (error) {
+    console.error(`[admin-verification] email delivery failed for application ${applicationId}: ${error.message}`);
+    delivery = { status: "failed" };
+  }
+  res.status(201).json({
+    applicationId,
+    status: "pending_verification",
+    email,
+    delivery,
+    message: "Enter the email verification code. Your application will not have admin access unless the Super Admin approves it.",
+  });
+});
+
+app.post("/api/auth/admin-applications/:applicationId/resend", async (req, res) => {
+  const applicationId = String(req.params.applicationId || "");
+  if (!isUuid(applicationId)) return res.status(400).json({ error: "Invalid admin application." });
+  const code = createEducatorOtp();
+  const client = await pool.connect();
+  let application;
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT a.id,a.status,u.email,v.sent_at,v.resend_count,v.resend_window_started_at
+       FROM admin_applications a
+       JOIN users u ON u.id=a.user_id
+       JOIN admin_application_verification_codes v ON v.application_id=a.id
+       WHERE a.id=$1 FOR UPDATE OF a,v`,
+      [applicationId],
+    );
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Admin application not found." });
+    }
+    application = found.rows[0];
+    if (application.status !== "pending_verification") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "This application no longer needs email verification." });
+    }
+    if (Date.now() - new Date(application.sent_at).getTime() < 30_000) {
+      await client.query("ROLLBACK");
+      return res.status(429).json({ error: "Wait 30 seconds before requesting another code." });
+    }
+    const withinWindow = Date.now() - new Date(application.resend_window_started_at).getTime() < 60 * 60 * 1000;
+    if (withinWindow && application.resend_count >= 5) {
+      await client.query("ROLLBACK");
+      return res.status(429).json({ error: "The resend limit has been reached. Try again in an hour." });
+    }
+    await client.query(
+      `UPDATE admin_application_verification_codes
+       SET code_hash=$1,expires_at=NOW()+INTERVAL '10 minutes',attempts=0,
+           sent_at=NOW(),resend_count=$2,resend_window_started_at=$3
+       WHERE application_id=$4`,
+      [
+        hashEducatorOtp(applicationId, "email", code),
+        withinWindow ? application.resend_count + 1 : 1,
+        withinWindow ? application.resend_window_started_at : new Date(),
+        applicationId,
+      ],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  try {
+    const delivery = await deliverEducatorOtp(application, "email", code, "admin");
+    return res.json({ delivery, message: "A new email verification code was sent." });
+  } catch (error) {
+    console.error(`[admin-verification] email resend failed for application ${applicationId}: ${error.message}`);
+    return res.status(503).json({ error: "Unable to send the email verification code right now. Try again later." });
+  }
+});
+
+app.post("/api/auth/admin-applications/:applicationId/verify", async (req, res) => {
+  const applicationId = String(req.params.applicationId || "");
+  const submittedCode = String(req.body.emailCode || "").trim();
+  if (!isUuid(applicationId)) return res.status(400).json({ error: "Invalid admin application." });
+  const client = await pool.connect();
+  let applicant;
+  const notifications = [];
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT a.id,a.user_id,a.status,u.tenant_id
+       FROM admin_applications a JOIN users u ON u.id=a.user_id
+       WHERE a.id=$1 FOR UPDATE OF a`,
+      [applicationId],
+    );
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Admin application not found." });
+    }
+    applicant = found.rows[0];
+    if (applicant.status !== "pending_verification") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "This application is no longer awaiting email verification." });
+    }
+    const saved = await client.query(
+      `SELECT code_hash,expires_at,attempts FROM admin_application_verification_codes
+       WHERE application_id=$1 FOR UPDATE`,
+      [applicationId],
+    );
+    if (!saved.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Email verification code not found. Request a new code." });
+    }
+    const record = saved.rows[0];
+    if (record.attempts >= 5 || new Date(record.expires_at).getTime() <= Date.now()) {
+      await client.query("COMMIT");
+      return res.status(400).json({ error: "The email code is expired or locked. Request a new code." });
+    }
+    const submittedHash = hashEducatorOtp(applicationId, "email", submittedCode);
+    const matches = /^[0-9]{6}$/.test(submittedCode)
+      && crypto.timingSafeEqual(Buffer.from(submittedHash), Buffer.from(record.code_hash));
+    if (!matches) {
+      await client.query(
+        "UPDATE admin_application_verification_codes SET attempts=attempts+1 WHERE application_id=$1",
+        [applicationId],
+      );
+      await client.query("COMMIT");
+      return res.status(400).json({ error: "The email verification code is incorrect." });
+    }
+    await client.query(
+      "UPDATE admin_application_verification_codes SET verified_at=NOW() WHERE application_id=$1",
+      [applicationId],
+    );
+    await client.query(
+      "UPDATE admin_applications SET status='pending_review',updated_at=NOW() WHERE id=$1",
+      [applicationId],
+    );
+    await client.query(
+      "UPDATE users SET email_verified_at=NOW(),account_approval_status='pending_review' WHERE id=$1",
+      [applicant.user_id],
+    );
+    const superAdmins = await client.query("SELECT id FROM users WHERE role='system'");
+    for (const superAdmin of superAdmins.rows) {
+      const notification = await client.query(
+        "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+        [superAdmin.id, "Admin access request", "A verified admin application is waiting for document review and tenant assignment."],
+      );
+      notifications.push({ userId: superAdmin.id, notification: notification.rows[0] });
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(
+    { user: { id: applicant.user_id, tenant_id: applicant.tenant_id } },
+    "admin.application.email_verified",
+    "admin_application",
+    applicationId,
+  );
+  for (const item of notifications) {
+    broadcast({ type: "notification", userId: item.userId, notification: item.notification });
+  }
+  broadcast({ type: "admin-application-created", systemAdminsOnly: true });
+  res.json({
+    status: "pending_review",
+    message: "Email verified. Your documents are awaiting Super Admin review; admin access is not active yet.",
+  });
+});
+
+app.get("/api/admin-applications", authenticate, requireRole("system"), async (req, res) => {
+  const [applications, tenants] = await Promise.all([
+    pool.query(
+      `SELECT a.id,a.user_id,a.organization_name,a.tenant_id,a.status,a.review_note,a.created_at,
+              u.name,u.email,u.email_verified_at,
+              photo.original_name AS profile_photo_name,
+              identity.original_name AS identity_document_name,
+              authorization.original_name AS authorization_document_name
+       FROM admin_applications a
+       JOIN users u ON u.id=a.user_id
+       JOIN uploads photo ON photo.id=a.profile_photo_upload_id AND photo.scan_status='clean'
+       JOIN uploads identity ON identity.id=a.identity_document_upload_id AND identity.scan_status='clean'
+       JOIN uploads authorization ON authorization.id=a.authorization_document_upload_id AND authorization.scan_status='clean'
+       WHERE a.status<>'pending_verification'
+       ORDER BY CASE WHEN a.status='pending_review' THEN 0 ELSE 1 END,a.created_at DESC
+       LIMIT 200`,
+    ),
+    pool.query("SELECT id,name FROM tenants ORDER BY name,id"),
+  ]);
+  res.json({ applications: applications.rows, tenants: tenants.rows });
+});
+
+app.patch("/api/admin-applications/:applicationId", authenticate, requireRole("system"), async (req, res) => {
+  const status = String(req.body.status || "");
+  const reviewNote = String(req.body.reviewNote || "").trim();
+  const applicationId = String(req.params.applicationId || "");
+  const createTenant = req.body.tenantId === "new";
+  let tenantId = req.body.tenantId == null || req.body.tenantId === "" || createTenant
+    ? null
+    : Number(req.body.tenantId);
+  if (!["approved", "rejected"].includes(status) || reviewNote.length > 1000
+      || (status === "approved" && !createTenant && (!Number.isInteger(tenantId) || tenantId < 1))) {
+    return res.status(400).json({ error: "Choose approve or reject, assign or create an organization for approval, and keep notes under 1,000 characters." });
+  }
+  if (!isUuid(applicationId)) return res.status(400).json({ error: "Invalid admin application." });
+  const client = await pool.connect();
+  let application;
+  let notification;
+  try {
+    await client.query("BEGIN");
+    const pending = await client.query(
+      `SELECT a.id,a.user_id,a.status,a.organization_name,u.name,u.email
+       FROM admin_applications a JOIN users u ON u.id=a.user_id
+       WHERE a.id=$1 FOR UPDATE OF a`,
+      [applicationId],
+    );
+    if (!pending.rowCount || pending.rows[0].status !== "pending_review") {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Verified pending admin application not found." });
+    }
+    application = pending.rows[0];
+    if (status === "approved") {
+      if (createTenant) {
+        const tenant = await client.query(
+          "INSERT INTO tenants(name) VALUES ($1) RETURNING id",
+          [application.organization_name],
+        );
+        tenantId = tenant.rows[0].id;
+      } else {
+        const tenant = await client.query("SELECT id FROM tenants WHERE id=$1 FOR UPDATE", [tenantId]);
+        if (!tenant.rowCount) {
+          await client.query("ROLLBACK");
+          return res.status(400).json({ error: "The selected organization does not exist." });
+        }
+      }
+    }
+    await client.query(
+      `UPDATE admin_applications
+       SET status=$1,tenant_id=$2,review_note=$3,reviewed_by=$4,reviewed_at=NOW(),updated_at=NOW()
+       WHERE id=$5`,
+      [status, status === "approved" ? tenantId : null, reviewNote || null, req.user.id, applicationId],
+    );
+    await client.query(
+      `UPDATE users SET account_approval_status=$1,tenant_id=COALESCE($2,tenant_id)
+       WHERE id=$3`,
+      [status, status === "approved" ? tenantId : null, application.user_id],
+    );
+    if (status === "approved") {
+      await client.query(
+        "INSERT INTO tenant_memberships(tenant_id,user_id,role) VALUES ($1,$2,'admin')",
+        [tenantId, application.user_id],
+      );
+    }
+    const createdNotification = await client.query(
+      "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+      [
+        application.user_id,
+        status === "approved" ? "Admin account approved" : "Admin application decision",
+        status === "approved"
+          ? `Your admin account for ${application.organization_name} was approved. Sign in to continue.`
+          : `Your admin application was not approved.${reviewNote ? ` Review note: ${reviewNote}` : ""}`,
+      ],
+    );
+    notification = createdNotification.rows[0];
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, `admin.application.${status}`, "admin_application", applicationId, {
+    tenantId: status === "approved" ? tenantId : null,
+    reviewNote,
+  });
+  broadcast({ type: "notification", userId: application.user_id, notification });
+  broadcast({ type: "admin-application-decision", userId: application.user_id, status, reviewNote });
+  try {
+    await sendNotificationEmail(
+      application.email,
+      status === "approved" ? "EduPilot admin application approved" : "EduPilot admin application decision",
+      status === "approved"
+        ? `Your admin application for ${application.organization_name} was approved. You can now sign in.`
+        : `Your admin application was not approved.${reviewNote ? ` Review note: ${reviewNote}` : ""}`,
+    );
+  } catch (error) {
+    console.error(`[admin-verification] decision email failed for application ${applicationId}: ${error.message}`);
+  }
+  res.json({ application: { id: applicationId, status, tenantId: status === "approved" ? tenantId : null, reviewNote } });
+});
+
+async function downloadAdminApplicationDocument(req, res, next, uploadColumn) {
+  if (req.user.role !== "system") return res.status(403).json({ error: "Super Admin access required." });
+  if (!isUuid(req.params.applicationId)) return res.status(400).json({ error: "Invalid admin application." });
+  const result = await pool.query(
+    `SELECT f.stored_name,f.original_name
+     FROM admin_applications a JOIN uploads f ON f.id=a.${uploadColumn}
+     WHERE a.id=$1 AND f.scan_status='clean'`,
+    [req.params.applicationId],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Admin application document not found." });
+  res.download(path.join(uploadDirectory, result.rows[0].stored_name), result.rows[0].original_name, (error) => {
+    if (error) next(error);
+  });
+}
+
+app.get("/api/admin-applications/:applicationId/profile-photo", authenticate, requireRole("system"), (req, res, next) => {
+  return downloadAdminApplicationDocument(req, res, next, "profile_photo_upload_id");
+});
+app.get("/api/admin-applications/:applicationId/identity-document", authenticate, requireRole("system"), (req, res, next) => {
+  return downloadAdminApplicationDocument(req, res, next, "identity_document_upload_id");
+});
+app.get("/api/admin-applications/:applicationId/authorization-document", authenticate, requireRole("system"), (req, res, next) => {
+  return downloadAdminApplicationDocument(req, res, next, "authorization_document_upload_id");
+});
+
 app.post("/api/auth/educator-applications", async (req, res) => {
   const name = String(req.body.name || "").trim();
   const email = String(req.body.email || "").trim().toLowerCase();
@@ -2210,7 +3199,7 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
   { name: "qualificationDocument", maxCount: 1 },
   { name: "identityDocument", maxCount: 1 },
   { name: "backgroundCheckDocument", maxCount: 1 },
-]), async (req, res) => {
+]), scanUploadedFiles, async (req, res) => {
   const applicationId = String(req.params.applicationId || "");
   const filesByName = req.files || {};
   const profilePhoto = filesByName.profilePhoto?.[0];
@@ -2381,17 +3370,17 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     const saveUpload = async (file) => {
       if (!file) return null;
       const result = await client.query(
-        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes)
-         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-        [req.user.id, req.user.tenant_id, file.originalname, file.filename, file.mimetype, file.size],
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+        [req.user.id, req.user.tenant_id, file.originalname, file.filename, file.mimetype, file.size, file.scanStatus],
       );
       return result.rows[0].id;
     };
     const profilePhotoUploadId = await saveUpload(profilePhoto);
     const identityUpload = await client.query(
-      `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-      [req.user.id, req.user.tenant_id, educatorIdDocument.originalname, educatorIdDocument.filename, educatorIdDocument.mimetype, educatorIdDocument.size],
+      `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+      [req.user.id, req.user.tenant_id, educatorIdDocument.originalname, educatorIdDocument.filename, educatorIdDocument.mimetype, educatorIdDocument.size, educatorIdDocument.scanStatus],
     );
     const qualificationUploadId = await saveUpload(qualificationDocument);
     const nationalIdUploadId = await saveUpload(identityDocument);
@@ -2572,6 +3561,13 @@ app.post("/api/auth/login", async (req, res) => {
       return res.status(403).json({ error: "Your educator profile was not approved. Contact the academy administrator." });
     }
   }
+  if (user.role === "admin" && user.account_approval_status !== "approved") {
+    return res.status(403).json({
+      error: user.account_approval_status === "rejected"
+        ? "Your admin application was not approved. Contact the Super Admin."
+        : "Your admin application is awaiting Super Admin approval.",
+    });
+  }
   if (user.mfa_enabled) {
     if (!mfaCode || !verifySync({ secret: user.mfa_secret, token: mfaCode }).valid) {
       return res.status(401).json({ error: "A valid MFA code is required.", mfaRequired: true });
@@ -2739,7 +3735,7 @@ async function downloadEducatorDocument(req, res, next, uploadColumn) {
   const result = await pool.query(
     `SELECT f.stored_name,f.original_name
      FROM educator_applications e JOIN uploads f ON f.id=e.${uploadColumn}
-     WHERE e.id=$1 AND ($2::boolean=true OR e.tenant_id=$3)`,
+     WHERE e.id=$1 AND f.scan_status='clean' AND ($2::boolean=true OR e.tenant_id=$3)`,
     [req.params.applicationId, isSystem, req.user.tenant_id],
   );
   if (!result.rowCount) return res.status(404).json({ error: "Educator document not found." });
@@ -3062,6 +4058,1035 @@ function matchesExpectedAccount(req, res) {
   return true;
 }
 
+const tenantSharedOperationRoutes = new Set([
+  "academic-studio", "assessment-blueprint", "assessment-studio", "academy-overview",
+  "access-admin", "ai-monitoring", "analytics-overview", "analytics-studio",
+  "audit-integrations", "content-approval", "curriculum-catalog", "enrollment-admin",
+  "finance-reconciliation", "governance-center", "interoperability-hub",
+  "platform-architecture", "platform-controls", "question-bank", "question-editor",
+  "refund-admin", "safety-review",
+]);
+const administratorOnlyOperationRoutes = new Set([
+  "access-admin", "ai-monitoring", "audit-integrations", "finance-reconciliation",
+  "governance-center", "interoperability-hub", "platform-controls", "refund-admin",
+  "safety-review",
+]);
+
+function normalizeLearningExperiencePayload(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const normalized = { ...payload };
+  const kind = String(payload.kind || "");
+  if (kind === "preferences") {
+    if (!["English", "Urdu", "Arabic", "Other"].includes(payload.language)
+      || !["Online", "Download for offline · preview", "Text-first", "Project-based"].includes(payload.learningMode)) return null;
+  } else if (kind === "offline-pack") {
+    if (!["Mathematics · linear equations", "Reading · short stories", "Science · observation journal"].includes(payload.title)) return null;
+  } else if (kind === "flashcard") {
+    if (typeof payload.front !== "string" || !payload.front.trim() || payload.front.length > 100
+      || typeof payload.back !== "string" || !payload.back.trim() || payload.back.length > 300) return null;
+  } else if (kind === "discussion-post") {
+    if (!["Study tips", "Project reflection", "Question for a teacher"].includes(payload.topic)
+      || typeof payload.message !== "string" || !payload.message.trim() || payload.message.length > 300) return null;
+  } else if (kind === "virtual-lab") {
+    if (!Number.isInteger(payload.trialA) || payload.trialA < 0 || payload.trialA > 10000
+      || !Number.isInteger(payload.trialB) || payload.trialB < 0 || payload.trialB > 10000
+      || typeof payload.observation !== "string" || payload.observation.length > 150) return null;
+    normalized.summary = `Mean distance ${((payload.trialA + payload.trialB) / 2).toFixed(1)} cm; difference ${Math.abs(payload.trialA - payload.trialB)} cm${payload.observation ? `; note: ${payload.observation}` : ""}`;
+    normalized.title = "Paper-airplane distance comparison";
+  } else {
+    return null;
+  }
+  delete normalized.reviewStatus;
+  delete normalized.flagged;
+  delete normalized.flaggedAt;
+  return normalized;
+}
+
+app.get("/api/operations/records", authenticate, async (req, res) => {
+  const route = String(req.query.route || "");
+  if (!/^[a-z0-9][a-z0-9-]{0,80}$/.test(route)) {
+    return res.status(400).json({ error: "A valid operations screen is required." });
+  }
+  if (administratorOnlyOperationRoutes.has(route) && !["admin", "system"].includes(req.user.role)) {
+    return res.status(403).json({ error: "Administrator access is required for this operations screen." });
+  }
+  const result = await pool.query(
+    `SELECT r.id,r.route,r.summary,r.payload,r.visibility,r.owner_id,r.created_at,r.updated_at,
+            CASE WHEN r.visibility='tenant' THEN actor.name ELSE NULL END AS actor_name,
+            COALESCE((
+              SELECT jsonb_agg(jsonb_build_object(
+                'decision',review.decision,'note',review.note,'reviewerName',reviewer.name,
+                'createdAt',review.created_at
+              ) ORDER BY review.created_at,review.id)
+              FROM academy_operation_reviews review
+              JOIN users reviewer ON reviewer.id=review.reviewer_id
+              WHERE review.record_id=r.id AND review.tenant_id=r.tenant_id
+            ),'[]'::jsonb) AS reviews
+     FROM academy_operation_records r
+     JOIN users actor ON actor.id=r.owner_id
+     WHERE r.tenant_id=$1 AND r.route=$2 AND r.deleted_at IS NULL
+       AND (
+         (r.visibility='account' AND r.owner_id=$3)
+         OR (r.visibility='tenant' AND (
+           $4 IN ('teacher','tutor','content','finance','admin','system')
+           OR ($2='learning-experience-hub' AND r.payload->>'kind'='discussion-post')
+         ))
+       )
+       AND (
+         r.payload->>'kind'<>'discussion-post'
+         OR COALESCE(r.payload->>'reviewStatus','submitted')<>'draft'
+         OR r.owner_id=$3
+       )
+       AND (
+         COALESCE(r.payload->>'reviewStatus','submitted')<>'removed'
+         OR r.owner_id=$3 OR $4 IN ('teacher','tutor','admin','system')
+       )
+       AND (
+         COALESCE(r.payload->>'flagged','false')<>'true'
+         OR r.owner_id=$3 OR $4 IN ('teacher','tutor','admin','system')
+       )
+     ORDER BY r.created_at DESC LIMIT 100`,
+    [req.user.tenant_id, route, req.user.id, req.user.role],
+  );
+  res.json({ records: result.rows });
+});
+
+app.post("/api/operations/records", authenticate, async (req, res) => {
+  const route = String(req.body.route || "");
+  const summary = String(req.body.summary || "").trim();
+  const payload = req.body.payload;
+  if (!/^[a-z0-9][a-z0-9-]{0,80}$/.test(route)
+    || !summary || summary.length > 500
+    || !payload || typeof payload !== "object" || Array.isArray(payload)
+    || Buffer.byteLength(JSON.stringify(payload), "utf8") > 20000) {
+    return res.status(400).json({ error: "Provide a valid screen, summary, and operation record under 20 KB." });
+  }
+  if (administratorOnlyOperationRoutes.has(route) && !["admin", "system"].includes(req.user.role)) {
+    return res.status(403).json({ error: "Administrator access is required for this operations screen." });
+  }
+  const recordPayload = route === "learning-experience-hub"
+    ? normalizeLearningExperiencePayload(payload)
+    : payload;
+  if (!recordPayload) {
+    return res.status(400).json({ error: "This learning experience record type or its details are not supported." });
+  }
+  const isDiscussionPost = route === "learning-experience-hub" && recordPayload.kind === "discussion-post";
+  if (isDiscussionPost) {
+    const intent = recordPayload.intent === "draft" ? "draft" : "submit";
+    delete recordPayload.intent;
+    recordPayload.reviewStatus = intent === "draft" ? "draft" : "submitted";
+  }
+  const visibility = (tenantSharedOperationRoutes.has(route) && ["teacher", "tutor", "content", "finance", "admin", "system"].includes(req.user.role))
+    || isDiscussionPost ? "tenant" : "account";
+  const result = await pool.query(
+    `INSERT INTO academy_operation_records
+       (id,tenant_id,owner_id,route,summary,payload,visibility)
+     VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
+     RETURNING id,route,summary,payload,visibility,created_at`,
+    [crypto.randomUUID(), req.user.tenant_id, req.user.id, route, summary, JSON.stringify(recordPayload), visibility],
+  );
+  await audit(req, "operations.record.create", "academy_operation_record", result.rows[0].id, { route, visibility });
+  if (route === "learning-experience-hub") {
+    broadcast({ type: "learning-experience-updated", tenantId: req.user.tenant_id });
+  }
+  res.status(201).json({ record: result.rows[0] });
+});
+
+app.patch("/api/operations/records/:recordId", authenticate, async (req, res) => {
+  if (!isUuid(req.params.recordId)) return res.status(400).json({ error: "A valid operations record ID is required." });
+  const summary = typeof req.body.summary === "string" ? req.body.summary.trim() : "";
+  const payload = normalizeLearningExperiencePayload(req.body.payload);
+  const intent = req.body.intent === "draft" ? "draft" : "submit";
+  if (!summary || summary.length > 500 || !payload
+      || Buffer.byteLength(JSON.stringify(payload), "utf8") > 20000) {
+    return res.status(400).json({ error: "Provide valid learning-experience details under 20 KB." });
+  }
+  if (payload.kind === "discussion-post") {
+    payload.reviewStatus = intent === "draft" ? "draft" : "submitted";
+  }
+  const result = await pool.query(
+    `UPDATE academy_operation_records
+     SET summary=$4,payload=payload - 'flagged' - 'flaggedAt' - 'reviewStatus'
+       || $5::jsonb,
+         updated_at=NOW()
+     WHERE id=$1 AND tenant_id=$2 AND owner_id=$3 AND route='learning-experience-hub'
+       AND deleted_at IS NULL AND payload->>'kind'=$6
+       AND (payload->>'kind'<>'discussion-post'
+         OR COALESCE(payload->>'reviewStatus','submitted') IN ('draft','revision_requested'))
+     RETURNING id,route,summary,payload,visibility,owner_id,created_at,updated_at`,
+    [req.params.recordId, req.user.tenant_id, req.user.id, summary, JSON.stringify(payload), payload.kind],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Editable learning-experience record not found." });
+  await audit(req, "operations.record.update", "academy_operation_record", req.params.recordId, { kind: payload.kind });
+  broadcast({ type: "learning-experience-updated", tenantId: req.user.tenant_id });
+  res.json({ record: result.rows[0] });
+});
+
+app.delete("/api/operations/records/:recordId", authenticate, async (req, res) => {
+  if (!isUuid(req.params.recordId)) return res.status(400).json({ error: "A valid operations record ID is required." });
+  const result = await pool.query(
+    `UPDATE academy_operation_records
+     SET deleted_at=NOW(),updated_at=NOW()
+     WHERE id=$1 AND tenant_id=$2 AND owner_id=$3 AND route='learning-experience-hub'
+       AND deleted_at IS NULL
+       AND (payload->>'kind'<>'discussion-post'
+         OR COALESCE(payload->>'reviewStatus','submitted') IN ('draft','revision_requested'))
+     RETURNING id,payload->>'kind' AS kind`,
+    [req.params.recordId, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Deletable learning-experience record not found." });
+  await audit(req, "operations.record.delete", "academy_operation_record", req.params.recordId, { kind: result.rows[0].kind });
+  broadcast({ type: "learning-experience-updated", tenantId: req.user.tenant_id });
+  res.json({ deleted: true });
+});
+
+app.post("/api/operations/records/:recordId/review", authenticate, requireRole("teacher", "tutor", "admin", "system"), async (req, res) => {
+  if (!isUuid(req.params.recordId)) return res.status(400).json({ error: "A valid operations record ID is required." });
+  const decision = String(req.body.decision || "");
+  const note = typeof req.body.note === "string" ? req.body.note.trim() : "";
+  if (!["finalize", "request_changes", "remove"].includes(decision) || note.length > 2000
+      || (decision === "request_changes" && !note)) {
+    return res.status(400).json({ error: "Choose a review decision and provide a note when requesting changes." });
+  }
+  const client = await pool.connect();
+  let review;
+  try {
+    await client.query("BEGIN");
+    const record = await client.query(
+      `SELECT id,owner_id,payload FROM academy_operation_records
+       WHERE id=$1 AND tenant_id=$2 AND route='learning-experience-hub'
+         AND visibility='tenant' AND deleted_at IS NULL FOR UPDATE`,
+      [req.params.recordId, req.user.tenant_id],
+    );
+    if (!record.rowCount || record.rows[0].owner_id === req.user.id
+        || record.rows[0].payload.kind !== "discussion-post" || !record.rows[0].payload.flagged
+        || ["finalized", "removed"].includes(record.rows[0].payload.reviewStatus)) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Reported discussion post not found in your review workspace." });
+    }
+    const updatedPayload = {
+      ...record.rows[0].payload,
+      flagged: decision !== "finalize",
+      reviewStatus: decision === "finalize" ? "finalized" : decision === "remove" ? "removed" : "revision_requested",
+    };
+    const savedReview = await client.query(
+      `INSERT INTO academy_operation_reviews(id,record_id,tenant_id,reviewer_id,decision,note)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       RETURNING id,decision,note,created_at`,
+      [crypto.randomUUID(), req.params.recordId, req.user.tenant_id, req.user.id, decision, note],
+    );
+    await client.query(
+      `UPDATE academy_operation_records SET payload=$2::jsonb,updated_at=NOW() WHERE id=$1`,
+      [req.params.recordId, JSON.stringify(updatedPayload)],
+    );
+    const notification = await client.query(
+      `INSERT INTO notifications(user_id,title,body)
+       VALUES ($1,'Discussion post reviewed',$2)
+       RETURNING id,user_id,title,body,read_at,created_at`,
+      [record.rows[0].owner_id, `Your discussion post review status is ${updatedPayload.reviewStatus}${note ? `: ${note}` : "."}`],
+    );
+    await client.query("COMMIT");
+    review = { ...savedReview.rows[0], notification: notification.rows[0] };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, `operations.discussion.review.${decision}`, "academy_operation_record", req.params.recordId);
+  broadcast({ type: "notification", userId: review.notification.user_id, notification: review.notification });
+  broadcast({ type: "learning-experience-updated", tenantId: req.user.tenant_id });
+  res.json({ review: { id: review.id, decision: review.decision, note: review.note, created_at: review.created_at } });
+});
+
+app.post("/api/operations/records/:recordId/report", authenticate, async (req, res) => {
+  if (!isUuid(req.params.recordId)) return res.status(400).json({ error: "A valid operations record ID is required." });
+  const result = await pool.query(
+    `UPDATE academy_operation_records
+     SET payload=payload || jsonb_build_object('flagged',true,'flaggedAt',NOW())
+     WHERE id=$1 AND tenant_id=$2 AND route='learning-experience-hub'
+       AND visibility='tenant' AND deleted_at IS NULL AND payload->>'kind'='discussion-post'
+       AND COALESCE(payload->>'reviewStatus','submitted') NOT IN ('finalized','removed')
+      AND COALESCE(payload->>'reviewStatus','submitted')<>'draft'
+      AND COALESCE(payload->>'flagged','false')<>'true' AND owner_id<>$3
+     RETURNING id,route,summary,visibility,created_at`,
+    [req.params.recordId, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Discussion post not found in this tenant." });
+  await audit(req, "discussion.post.report", "academy_operation_record", req.params.recordId);
+  broadcast({ type: "learning-experience-updated", tenantId: req.user.tenant_id });
+  res.json({ record: result.rows[0], message: "Discussion post was flagged for tenant staff review." });
+});
+
+app.get("/api/home-school/legacy-records", authenticate, requireRole("parent"), async (req, res) => {
+  const kind = String(req.query.kind || "");
+  if (!["assignment", "exam"].includes(kind)) {
+    return res.status(400).json({ error: "Choose the assignment or exam record type." });
+  }
+  const result = await pool.query(
+    `SELECT id,kind,learner_name,title,subject,event_date,status,details,created_at,updated_at
+     FROM home_school_legacy_records
+     WHERE tenant_id=$1 AND owner_id=$2 AND kind=$3
+     ORDER BY event_date DESC NULLS LAST,created_at DESC`,
+    [req.user.tenant_id, req.user.id, kind],
+  );
+  res.json({ records: result.rows });
+});
+
+app.post("/api/home-school/legacy-records", authenticate, requireRole("parent"), async (req, res) => {
+  const kind = String(req.body.kind || "");
+  const learnerName = String(req.body.learnerName || "").trim();
+  const title = String(req.body.title || "").trim();
+  const subject = String(req.body.subject || "").trim();
+  const date = String(req.body.date || "").trim();
+  const details = req.body.details;
+  if (!["assignment", "exam"].includes(kind)
+    || !learnerName || learnerName.length > 100
+    || !title || title.length > 160
+    || !subject || subject.length > 100
+    || !isPlannerDate(date)
+    || !details || typeof details !== "object" || Array.isArray(details)
+    || Buffer.byteLength(JSON.stringify(details), "utf8") > 10000) {
+    return res.status(400).json({ error: "Enter a learner name, title, subject, valid date, and record details under 10 KB." });
+  }
+  const maximumScore = Number(details.maxScore);
+  if (!Number.isInteger(maximumScore) || maximumScore < 1 || maximumScore > 1000) {
+    return res.status(400).json({ error: "Maximum score must be a whole number from 1 to 1,000." });
+  }
+  if (kind === "exam" && (!Number.isInteger(Number(details.questionCount)) || Number(details.questionCount) < 1 || Number(details.questionCount) > 200)) {
+    return res.status(400).json({ error: "Mock exam question count must be between 1 and 200." });
+  }
+  const result = await pool.query(
+    `INSERT INTO home_school_legacy_records
+       (id,tenant_id,owner_id,kind,learner_name,title,subject,event_date,details)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
+     RETURNING id,kind,learner_name,title,subject,event_date,status,details,created_at,updated_at`,
+    [crypto.randomUUID(), req.user.tenant_id, req.user.id, kind, learnerName, title, subject, date, JSON.stringify(details)],
+  );
+  await audit(req, `home_school.legacy.${kind}.create`, "home_school_legacy_record", result.rows[0].id);
+  res.status(201).json({ record: result.rows[0] });
+});
+
+app.post("/api/home-school/legacy-records/:recordId/action", authenticate, requireRole("parent"), async (req, res) => {
+  if (!isUuid(req.params.recordId)) return res.status(400).json({ error: "A valid Home School record ID is required." });
+  const action = String(req.body.action || "");
+  const response = String(req.body.response || "").trim();
+  const note = String(req.body.note || "").trim();
+  const score = req.body.score === undefined || req.body.score === null || req.body.score === "" ? null : Number(req.body.score);
+  if (response.length > 5000 || note.length > 1000 || (score !== null && (!Number.isInteger(score) || score < 0 || score > 1000))) {
+    return res.status(400).json({ error: "Submission text, review note, or score is outside the allowed limits." });
+  }
+  const current = await pool.query(
+    `SELECT id,kind,status,details FROM home_school_legacy_records
+     WHERE id=$1 AND tenant_id=$2 AND owner_id=$3`,
+    [req.params.recordId, req.user.tenant_id, req.user.id],
+  );
+  if (!current.rowCount) return res.status(404).json({ error: "Home School record not found." });
+  const record = current.rows[0];
+  let status = record.status;
+  let details = record.details || {};
+  if (record.kind === "assignment" && action === "submit" && record.status === "planned" && response) {
+    status = "submitted";
+    details = { ...details, response, submittedAt: new Date().toISOString() };
+  } else if (record.kind === "assignment" && action === "complete" && record.status === "submitted") {
+    status = "completed";
+    details = { ...details, completedAt: new Date().toISOString() };
+  } else if (record.kind === "exam" && action === "record-result") {
+    const maximum = Number(details.maxScore);
+    if (score === null || score > maximum) {
+      return res.status(400).json({ error: `Enter a whole-number result from 0 to ${maximum}.` });
+    }
+    status = "reviewed";
+    details = { ...details, score, resultNote: note, recordedAt: new Date().toISOString() };
+  } else {
+    return res.status(409).json({ error: "This action is not available for the current Home School record." });
+  }
+  const result = await pool.query(
+    `UPDATE home_school_legacy_records
+     SET status=$1,details=$2::jsonb,updated_at=NOW()
+     WHERE id=$3 AND tenant_id=$4 AND owner_id=$5
+     RETURNING id,kind,learner_name,title,subject,event_date,status,details,created_at,updated_at`,
+    [status, JSON.stringify(details), record.id, req.user.tenant_id, req.user.id],
+  );
+  await audit(req, `home_school.legacy.${record.kind}.${action}`, "home_school_legacy_record", record.id, { status });
+  res.json({ record: result.rows[0] });
+});
+
+const homeFamilyRecordKinds = new Set([
+  "profile", "academic_plan", "material", "reward", "library", "portfolio_activity", "tutor_request",
+  "competition_entry", "experiential_project",
+]);
+const homeFamilyAttachmentExtensions = new Set([
+  ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp3", ".wav", ".ogg", ".mp4", ".webm",
+  ".doc", ".docx", ".txt",
+]);
+
+async function removeHomeFamilyTemporaryFiles(files) {
+  await Promise.all(files.map(async (file) => {
+    try {
+      await fs.promises.rm(file.path, { force: true });
+    } catch (error) {
+      console.error("Unable to remove a rejected family-workspace upload.", error);
+    }
+  }));
+}
+
+async function canReadHomeFamilyRecord(req, recordId, client = pool, lock = false) {
+  const result = await client.query(
+    `SELECT r.id,r.tenant_id,r.guardian_id,r.learner_id,r.created_by,r.assigned_to,r.kind,r.title,r.details,r.status
+     FROM home_school_family_records r
+     WHERE r.id=$1 AND r.tenant_id=$2 AND r.deleted_at IS NULL
+       AND (
+         ($3='parent' AND r.guardian_id=$4 AND EXISTS (
+           SELECT 1 FROM family_links f
+           WHERE f.tenant_id=r.tenant_id AND f.guardian_id=r.guardian_id
+             AND f.learner_id=r.learner_id AND f.revoked_at IS NULL
+         ) AND EXISTS (
+           SELECT 1 FROM users learner
+           WHERE learner.id=r.learner_id AND learner.tenant_id=r.tenant_id
+             AND learner.account_approval_status='approved'
+         ) AND (r.status<>'draft' OR r.created_by=$4))
+         OR ($3='student' AND r.learner_id=$4 AND (r.status<>'draft' OR r.created_by=$4) AND EXISTS (
+           SELECT 1 FROM users learner
+           WHERE learner.id=r.learner_id AND learner.tenant_id=r.tenant_id
+             AND learner.account_approval_status='approved'
+         ))
+         OR $3 IN ('admin','system')
+         OR ($3 IN ('teacher','tutor')
+           AND EXISTS (
+             SELECT 1 FROM users educator
+             WHERE educator.id=$4 AND educator.tenant_id=r.tenant_id
+               AND educator.role IN ('teacher','tutor')
+               AND educator.educator_approval_status='approved'
+           )
+           AND (r.status<>'draft' OR r.created_by=$4)
+           AND EXISTS (
+             SELECT 1 FROM family_links active_link
+             JOIN users approved_learner ON approved_learner.id=active_link.learner_id
+             WHERE active_link.tenant_id=r.tenant_id AND active_link.guardian_id=r.guardian_id
+               AND active_link.learner_id=r.learner_id AND active_link.revoked_at IS NULL
+               AND approved_learner.account_approval_status='approved'
+           )
+           AND (r.assigned_to IS NULL OR r.assigned_to=$4)
+           AND EXISTS (
+             SELECT 1 FROM learning_enrollments e
+             JOIN learning_course_staff s ON s.course_id=e.course_id AND s.staff_user_id=$4
+             JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
+             WHERE e.tenant_id=r.tenant_id AND e.learner_id=r.learner_id
+               AND e.status='active' AND c.status='published'
+           )
+         )
+       )
+     ${lock ? "FOR UPDATE OF r" : ""}`,
+    [recordId, req.user.tenant_id, req.user.role, req.user.id],
+  );
+  return result.rows[0] || null;
+}
+
+app.get("/api/home-school/family-workspace/candidates", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  const learners = req.user.role === "parent"
+    ? await pool.query(
+      `SELECT u.id AS learner_id,u.name AS learner_name,u.account_approval_status,
+              f.relationship
+       FROM family_links f JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id
+       WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.revoked_at IS NULL
+       ORDER BY f.created_at DESC`,
+      [req.user.tenant_id, req.user.id],
+    )
+    : req.user.role === "student"
+      ? await pool.query(
+        `SELECT DISTINCT u.id AS learner_id,u.name AS learner_name,u.account_approval_status,
+                f.guardian_id,guardian.name AS guardian_name,f.relationship
+         FROM users u
+         JOIN family_links f ON f.learner_id=u.id AND f.tenant_id=u.tenant_id AND f.revoked_at IS NULL
+         JOIN users guardian ON guardian.id=f.guardian_id AND guardian.tenant_id=f.tenant_id
+         WHERE u.id=$2 AND u.tenant_id=$1 AND u.role='student'
+           AND u.account_approval_status='approved'`,
+        [req.user.tenant_id, req.user.id],
+      )
+      : await pool.query(
+      `      SELECT DISTINCT ON (learner.id) learner.id AS learner_id,learner.name AS learner_name,
+              learner.account_approval_status,f.guardian_id,guardian.name AS guardian_name
+       FROM family_links f
+       JOIN users learner ON learner.id=f.learner_id AND learner.tenant_id=f.tenant_id
+         AND learner.account_approval_status='approved'
+       JOIN users guardian ON guardian.id=f.guardian_id AND guardian.tenant_id=f.tenant_id
+       JOIN learning_enrollments e ON e.tenant_id=f.tenant_id AND e.learner_id=f.learner_id AND e.status='active'
+       JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id AND c.status='published'
+       JOIN learning_course_staff s ON s.course_id=c.id AND s.staff_user_id=$2
+       WHERE f.tenant_id=$1 AND f.revoked_at IS NULL
+       ORDER BY learner.id,f.created_at DESC`,
+      [req.user.tenant_id, req.user.id],
+    );
+  const educators = ["parent", "student"].includes(req.user.role)
+    ? await pool.query(
+      `SELECT DISTINCT u.id AS educator_id,u.name AS educator_name,u.role,
+              e.learner_id,string_agg(DISTINCT c.subject,', ' ORDER BY c.subject) AS subjects
+       FROM family_links f
+       JOIN users learner ON learner.id=f.learner_id AND learner.tenant_id=f.tenant_id
+         AND learner.account_approval_status='approved'
+       JOIN learning_enrollments e ON e.tenant_id=f.tenant_id AND e.learner_id=f.learner_id AND e.status='active'
+       JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id AND c.status='published'
+       JOIN learning_course_staff s ON s.course_id=c.id
+       JOIN users u ON u.id=s.staff_user_id AND u.tenant_id=c.tenant_id
+         AND u.role IN ('teacher','tutor') AND u.educator_approval_status='approved'
+       WHERE f.tenant_id=$1 AND f.revoked_at IS NULL
+         AND ($2::text='parent' AND f.guardian_id=$3 OR $2::text='student' AND f.learner_id=$3)
+       GROUP BY u.id,u.name,u.role,e.learner_id
+       ORDER BY u.name`,
+      [req.user.tenant_id, req.user.role, req.user.id],
+    )
+    : { rows: [] };
+  res.json({ learners: learners.rows, educators: educators.rows });
+});
+
+app.get("/api/home-school/family-records", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const kind = req.query.kind === undefined ? null : String(req.query.kind);
+  if (kind !== null && !homeFamilyRecordKinds.has(kind)) {
+    return res.status(400).json({ error: "Choose a supported family workspace record type." });
+  }
+  const result = await pool.query(
+    `SELECT r.id,r.kind,r.title,r.details,r.status,r.created_at,r.updated_at,
+            r.created_by,r.guardian_id,r.learner_id,r.assigned_to,
+            guardian.name AS guardian_name,learner.name AS learner_name,creator.name AS creator_name,
+            assigned.name AS assigned_name,
+            COALESCE((
+              SELECT jsonb_agg(jsonb_build_object(
+                'id',f.upload_id,'name',u.original_name,'sizeBytes',u.size_bytes,
+                'mimeType',u.mime_type,'downloadUrl',
+                '/api/home-school/family-records/'||r.id||'/files/'||f.upload_id
+              ) ORDER BY u.original_name)
+              FROM home_school_family_record_files f
+              JOIN uploads u ON u.id=f.upload_id AND u.scan_status='clean'
+              WHERE f.record_id=r.id AND u.tenant_id=r.tenant_id
+            ),'[]'::jsonb) AS files,
+            COALESCE((
+              SELECT jsonb_agg(jsonb_build_object(
+                'id',m.id,'authorId',m.author_id,'authorName',author.name,
+                'authorRole',author.role,'message',m.message,'createdAt',m.created_at
+              ) ORDER BY m.created_at,m.id)
+              FROM home_school_family_record_messages m
+              JOIN users author ON author.id=m.author_id
+              WHERE m.record_id=r.id AND m.tenant_id=r.tenant_id
+            ),'[]'::jsonb) AS messages,
+            COALESCE((
+              SELECT jsonb_agg(jsonb_build_object(
+                'id',review.id,'reviewerName',reviewer.name,'decision',review.decision,
+                'note',review.note,'createdAt',review.created_at
+              ) ORDER BY review.created_at,review.id)
+              FROM home_school_family_record_reviews review
+              JOIN users reviewer ON reviewer.id=review.reviewer_id
+              WHERE review.record_id=r.id AND review.tenant_id=r.tenant_id
+            ),'[]'::jsonb) AS reviews
+     FROM home_school_family_records r
+     JOIN users guardian ON guardian.id=r.guardian_id
+     JOIN users learner ON learner.id=r.learner_id
+     JOIN users creator ON creator.id=r.created_by
+     LEFT JOIN users assigned ON assigned.id=r.assigned_to
+     WHERE r.tenant_id=$1 AND r.deleted_at IS NULL AND ($4::text IS NULL OR r.kind=$4)
+       AND (
+         ($2='parent' AND r.guardian_id=$3 AND learner.account_approval_status='approved'
+           AND (r.status<>'draft' OR r.created_by=$3) AND EXISTS (
+           SELECT 1 FROM family_links f WHERE f.tenant_id=r.tenant_id
+             AND f.guardian_id=r.guardian_id AND f.learner_id=r.learner_id AND f.revoked_at IS NULL
+         ))
+         OR $2 IN ('admin','system')
+         OR ($2='student' AND r.learner_id=$3 AND learner.account_approval_status='approved'
+           AND (r.status<>'draft' OR r.created_by=$3))
+         OR ($2 IN ('teacher','tutor')
+           AND EXISTS (
+             SELECT 1 FROM users educator
+             WHERE educator.id=$3 AND educator.tenant_id=r.tenant_id
+               AND educator.role IN ('teacher','tutor')
+               AND educator.educator_approval_status='approved'
+           )
+           AND (r.status<>'draft' OR r.created_by=$3)
+           AND EXISTS (
+             SELECT 1 FROM family_links active_link
+             WHERE active_link.tenant_id=r.tenant_id AND active_link.guardian_id=r.guardian_id
+               AND active_link.learner_id=r.learner_id AND active_link.revoked_at IS NULL
+               AND learner.account_approval_status='approved'
+           )
+           AND (r.assigned_to IS NULL OR r.assigned_to=$3)
+           AND EXISTS (
+             SELECT 1 FROM learning_enrollments e
+             JOIN learning_course_staff s ON s.course_id=e.course_id AND s.staff_user_id=$3
+             JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
+             WHERE e.tenant_id=r.tenant_id AND e.learner_id=r.learner_id
+               AND e.status='active' AND c.status='published'
+           )
+         )
+       )
+     ORDER BY r.updated_at DESC,r.id
+     LIMIT 200`,
+    [req.user.tenant_id, req.user.role, req.user.id, kind],
+  );
+  res.json({ records: result.rows });
+});
+
+app.post(
+  "/api/home-school/family-records",
+  authenticate,
+  requireRole("parent", "student", "teacher", "tutor"),
+  upload.array("files", 5),
+  scanUploadedFiles,
+  async (req, res) => {
+    const files = Array.isArray(req.files) ? req.files : [];
+    const kind = String(req.body.kind || "");
+    const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
+    const learnerId = Number(req.body.learnerId);
+    const status = req.body.status === "draft" ? "draft" : "submitted";
+    let inputDetails;
+    try {
+      inputDetails = typeof req.body.details === "string" ? JSON.parse(req.body.details) : req.body.details;
+    } catch {
+      await removeHomeFamilyTemporaryFiles(files);
+      return res.status(400).json({ error: "Family record details must be valid JSON." });
+    }
+    const details = normalizeHomeFamilyDetails(kind, inputDetails);
+    const assignedTo = req.body.assignedTo === undefined || req.body.assignedTo === ""
+      ? null
+      : Number(req.body.assignedTo);
+    const validFiles = files.every((file) => homeFamilyAttachmentExtensions.has(path.extname(file.originalname).toLowerCase()));
+    if (!homeFamilyRecordKinds.has(kind)
+        || (req.user.role === "student" && !["competition_entry", "experiential_project"].includes(kind))
+        || !title || title.length > 180
+        || !Number.isInteger(learnerId) || learnerId < 1 || !details
+        || Buffer.byteLength(JSON.stringify(details), "utf8") > 10000
+        || (assignedTo !== null && (!Number.isInteger(assignedTo) || assignedTo < 1))
+        || (["teacher", "tutor"].includes(req.user.role) && assignedTo !== null && assignedTo !== req.user.id)
+        || (req.user.role === "student" && assignedTo === null)
+        || !validFiles) {
+      await removeHomeFamilyTemporaryFiles(files);
+      return res.status(400).json({ error: "Provide a supported record, linked learner, valid details, and only supported attachment files." });
+    }
+    const id = crypto.randomUUID();
+    const client = await pool.connect();
+    let created;
+    let guardianId;
+    const effectiveAssignedTo = ["teacher", "tutor"].includes(req.user.role) ? req.user.id : assignedTo;
+    try {
+      await client.query("BEGIN");
+      const familyLink = req.user.role === "parent"
+        ? await client.query(
+          `SELECT f.guardian_id FROM users u
+           JOIN family_links f ON f.learner_id=u.id AND f.tenant_id=u.tenant_id
+           WHERE u.id=$1 AND u.tenant_id=$2 AND u.role='student'
+             AND u.account_approval_status='approved'
+             AND f.guardian_id=$3 AND f.revoked_at IS NULL
+           FOR SHARE OF u,f`,
+          [learnerId, req.user.tenant_id, req.user.id],
+        )
+        : req.user.role === "student"
+          ? await client.query(
+            `SELECT f.guardian_id FROM users u
+             JOIN family_links f ON f.learner_id=u.id AND f.tenant_id=u.tenant_id
+             WHERE u.id=$1 AND u.tenant_id=$2 AND u.id=$3 AND u.role='student'
+               AND u.account_approval_status='approved' AND f.revoked_at IS NULL
+             ORDER BY f.created_at DESC LIMIT 1
+             FOR SHARE OF u,f`,
+            [learnerId, req.user.tenant_id, req.user.id],
+          )
+        : await client.query(
+          `SELECT f.guardian_id FROM users learner
+           JOIN family_links f ON f.learner_id=learner.id AND f.tenant_id=learner.tenant_id
+             AND f.revoked_at IS NULL
+           JOIN learning_enrollments e ON e.tenant_id=f.tenant_id AND e.learner_id=learner.id AND e.status='active'
+           JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id AND c.status='published'
+           JOIN learning_course_staff s ON s.course_id=c.id AND s.staff_user_id=$3
+           WHERE learner.id=$1 AND learner.tenant_id=$2 AND learner.role='student'
+             AND learner.account_approval_status='approved'
+           ORDER BY f.created_at DESC LIMIT 1
+           FOR SHARE OF learner,f`,
+          [learnerId, req.user.tenant_id, req.user.id],
+        );
+      if (!familyLink.rowCount) {
+        await client.query("ROLLBACK");
+        await removeHomeFamilyTemporaryFiles(files);
+        return res.status(404).json({ error: "Choose an approved learner currently linked to your family or educator account." });
+      }
+      guardianId = familyLink.rows[0].guardian_id;
+      if (["parent", "student"].includes(req.user.role) && effectiveAssignedTo !== null) {
+        const eligible = await client.query(
+          `SELECT 1 FROM users educator
+           WHERE educator.id=$1 AND educator.tenant_id=$2
+             AND educator.role IN ('teacher','tutor') AND educator.educator_approval_status='approved'
+             AND EXISTS (
+               SELECT 1 FROM learning_enrollments e
+               JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
+               JOIN learning_course_staff s ON s.course_id=c.id AND s.staff_user_id=educator.id
+               WHERE e.tenant_id=$2 AND e.learner_id=$3 AND e.status='active' AND c.status='published'
+             )`,
+          [effectiveAssignedTo, req.user.tenant_id, learnerId],
+        );
+        if (!eligible.rowCount) {
+          await client.query("ROLLBACK");
+          await removeHomeFamilyTemporaryFiles(files);
+          return res.status(400).json({ error: "Choose a currently assigned educator for this learner." });
+        }
+      }
+      const record = await client.query(
+        `INSERT INTO home_school_family_records
+           (id,tenant_id,guardian_id,learner_id,created_by,assigned_to,kind,title,details,status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10)
+         RETURNING id,kind,title,status,created_at,updated_at`,
+        [id, req.user.tenant_id, guardianId, learnerId, req.user.id, effectiveAssignedTo,
+          kind, title, JSON.stringify(details), status],
+      );
+      const uploadRows = [];
+      for (const file of files) {
+        const originalName = path.basename(String(file.originalname).replaceAll("\\", "/")).slice(0, 255);
+        const uploadResult = await client.query(
+          `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+           VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id,original_name,size_bytes,mime_type`,
+          [req.user.id, req.user.tenant_id, originalName, file.filename, file.mimetype, file.size, file.scanStatus],
+        );
+        await client.query(
+          "INSERT INTO home_school_family_record_files(record_id,upload_id) VALUES ($1,$2)",
+          [id, uploadResult.rows[0].id],
+        );
+        uploadRows.push(uploadResult.rows[0]);
+      }
+      const notifications = await client.query(
+        `INSERT INTO notifications(user_id,title,body)
+         SELECT DISTINCT targets.user_id,$3,$4
+         FROM (
+           SELECT $1::int AS user_id
+           UNION
+           SELECT s.staff_user_id
+           FROM learning_enrollments e
+           JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
+           JOIN learning_course_staff s ON s.course_id=c.id
+           JOIN users staff ON staff.id=s.staff_user_id
+             AND staff.role IN ('teacher','tutor') AND staff.educator_approval_status='approved'
+           WHERE e.tenant_id=$2 AND e.learner_id=$5 AND e.status='active'
+             AND c.status='published' AND ($6::int IS NULL OR s.staff_user_id=$6)
+           UNION
+           SELECT id FROM users WHERE tenant_id=$2 AND role='admin'
+         ) targets
+         WHERE $8='submitted' AND targets.user_id<>$7
+         RETURNING id,user_id,title,body,read_at,created_at`,
+        [guardianId, req.user.tenant_id, "Family learning record updated",
+          `${title} is ready for ${kind.replaceAll("_", " ")} review.`, learnerId,
+          effectiveAssignedTo, req.user.id, status],
+      );
+      await client.query("COMMIT");
+      created = { record: record.rows[0], files: uploadRows, notifications: notifications.rows };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      await removeHomeFamilyTemporaryFiles(files);
+      throw error;
+    } finally {
+      client.release();
+    }
+    await audit(req, `home_school.family_record.${kind}.create`, "home_school_family_record", id, {
+      learnerId,
+      assignedTo: effectiveAssignedTo,
+      attachmentCount: created.files.length,
+    });
+    for (const notification of created.notifications) {
+      broadcast({ type: "notification", userId: notification.user_id, notification });
+    }
+    broadcast({ type: "home-family-record-updated", tenantId: req.user.tenant_id });
+    res.status(201).json({ record: created.record, files: created.files });
+  },
+);
+
+app.patch("/api/home-school/family-records/:recordId", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  if (!isUuid(req.params.recordId)) return res.status(400).json({ error: "A valid family record is required." });
+  const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
+  const details = normalizeHomeFamilyDetails(String(req.body.kind || ""), req.body.details);
+  const intent = req.body.intent === "submit" ? "submit" : "draft";
+  if (!title || title.length > 180 || !details || Buffer.byteLength(JSON.stringify(details), "utf8") > 10000) {
+    return res.status(400).json({ error: "Provide a valid title and complete record details." });
+  }
+  const client = await pool.connect();
+  let saved;
+  let notifications = [];
+  try {
+    await client.query("BEGIN");
+    const record = await canReadHomeFamilyRecord(req, req.params.recordId, client, true);
+    if (!record || record.created_by !== req.user.id
+        || (req.user.role === "student" && !["competition_entry", "experiential_project"].includes(record.kind))
+        || !["draft", "revision_requested"].includes(record.status)
+        || record.kind !== req.body.kind) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Editable draft not found in your authorized workspace." });
+    }
+    const status = intent === "submit" ? "submitted" : "draft";
+    const result = await client.query(
+      `UPDATE home_school_family_records
+       SET title=$2,details=$3::jsonb,status=$4,updated_at=NOW()
+       WHERE id=$1
+       RETURNING id,kind,title,status,created_at,updated_at`,
+      [record.id, title, JSON.stringify(details), status],
+    );
+    if (status === "submitted") {
+      const recipients = await client.query(
+        `SELECT DISTINCT s.staff_user_id AS user_id
+         FROM learning_enrollments e
+         JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
+         JOIN learning_course_staff s ON s.course_id=c.id
+         JOIN users educator ON educator.id=s.staff_user_id
+           AND educator.tenant_id=c.tenant_id AND educator.role IN ('teacher','tutor')
+           AND educator.educator_approval_status='approved'
+         WHERE e.tenant_id=$1 AND e.learner_id=$2 AND e.status='active'
+           AND c.status='published' AND ($3::int IS NULL OR s.staff_user_id=$3)`,
+        [req.user.tenant_id, record.learner_id, record.assigned_to],
+      );
+      const noticeResult = await client.query(
+        `INSERT INTO notifications(user_id,title,body)
+         SELECT user_id,'Family submission ready for review',$2
+         FROM UNNEST($1::int[]) AS recipients(user_id)
+         WHERE user_id<>$3
+         RETURNING id,user_id,title,body,read_at,created_at`,
+        [recipients.rows.map((row) => row.user_id), `${title} was submitted for educator review.`, req.user.id],
+      );
+      notifications = noticeResult.rows;
+    }
+    await client.query("COMMIT");
+    saved = result.rows[0];
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "home_school.family_record.update", "home_school_family_record", req.params.recordId, { status: saved.status });
+  for (const notification of notifications) {
+    broadcast({ type: "notification", userId: notification.user_id, notification });
+  }
+  broadcast({ type: "home-family-record-updated", tenantId: req.user.tenant_id });
+  res.json({ record: saved });
+});
+
+app.delete("/api/home-school/family-records/:recordId", authenticate, requireRole("parent", "student", "teacher", "tutor"), async (req, res) => {
+  if (!isUuid(req.params.recordId)) return res.status(400).json({ error: "A valid family record is required." });
+  const client = await pool.connect();
+  let deleted;
+  try {
+    await client.query("BEGIN");
+    const record = await canReadHomeFamilyRecord(req, req.params.recordId, client, true);
+    if (!record || record.created_by !== req.user.id
+        || (req.user.role === "student" && !["competition_entry", "experiential_project"].includes(record.kind))
+        || !["draft", "revision_requested"].includes(record.status)) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Deletable draft not found in your authorized workspace." });
+    }
+    const result = await client.query(
+      `UPDATE home_school_family_records SET deleted_at=NOW(),updated_at=NOW()
+       WHERE id=$1 RETURNING id,kind,status`,
+      [record.id],
+    );
+    await client.query("COMMIT");
+    deleted = result.rows[0];
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "home_school.family_record.delete", "home_school_family_record", req.params.recordId, { kind: deleted.kind });
+  broadcast({ type: "home-family-record-updated", tenantId: req.user.tenant_id });
+  res.json({ deleted: true });
+});
+
+app.post("/api/home-school/family-records/:recordId/review", authenticate, requireRole("teacher", "tutor", "admin", "system"), async (req, res) => {
+  if (!isUuid(req.params.recordId)) return res.status(400).json({ error: "A valid family record is required." });
+  const decision = String(req.body.decision || "");
+  const note = typeof req.body.note === "string" ? req.body.note.trim() : "";
+  if (!["request_changes", "finalize"].includes(decision) || note.length > 2000
+      || (decision === "request_changes" && !note)) {
+    return res.status(400).json({ error: "Choose a review decision and provide a note when requesting changes." });
+  }
+  const client = await pool.connect();
+  let saved;
+  try {
+    await client.query("BEGIN");
+    const record = await canReadHomeFamilyRecord(req, req.params.recordId, client, true);
+    if (!record || record.created_by === req.user.id
+        || !["submitted", "in_review", "responded"].includes(record.status)) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Reviewable submission not found in your assigned workspace." });
+    }
+    const status = decision === "finalize" ? "finalized" : "revision_requested";
+    const review = await client.query(
+      `INSERT INTO home_school_family_record_reviews(id,record_id,tenant_id,reviewer_id,decision,note)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       RETURNING id,decision,note,created_at`,
+      [crypto.randomUUID(), record.id, req.user.tenant_id, req.user.id, decision, note],
+    );
+    await client.query(
+      "UPDATE home_school_family_records SET status=$1,updated_at=NOW() WHERE id=$2",
+      [status, record.id],
+    );
+    const recipients = [...new Set([record.guardian_id, record.created_by].filter((id) => id !== req.user.id))];
+    const notifications = await client.query(
+      `INSERT INTO notifications(user_id,title,body)
+       SELECT user_id,$2,$3 FROM UNNEST($1::int[]) AS recipients(user_id)
+       RETURNING id,user_id,title,body,read_at,created_at`,
+      [recipients, decision === "finalize" ? "Family submission finalized" : "Family submission needs changes",
+        decision === "finalize" ? `${record.title} was finalized by an assigned educator.` : `${record.title} needs changes: ${note}`],
+    );
+    await client.query("COMMIT");
+    saved = { review: review.rows[0], notifications: notifications.rows, status };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, `home_school.family_record.review.${decision}`, "home_school_family_record", req.params.recordId, { status: saved.status });
+  for (const notification of saved.notifications) {
+    broadcast({ type: "notification", userId: notification.user_id, notification });
+  }
+  broadcast({ type: "home-family-record-updated", tenantId: req.user.tenant_id });
+  res.json({ review: saved.review, status: saved.status });
+});
+
+app.post("/api/home-school/family-records/:recordId/messages", authenticate, requireRole("parent", "student", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  if (!isUuid(req.params.recordId)) return res.status(400).json({ error: "A valid family record is required." });
+  const message = typeof req.body.message === "string" ? req.body.message.trim() : "";
+  if (!message || message.length > 4000) {
+    return res.status(400).json({ error: "Enter a reply of 1–4,000 characters." });
+  }
+  const client = await pool.connect();
+  let saved;
+  try {
+    await client.query("BEGIN");
+    const record = await canReadHomeFamilyRecord(req, req.params.recordId, client, true);
+    if (!record || ["closed", "finalized"].includes(record.status)) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Open family record not found in your authorized workspace." });
+    }
+    const familyReply = ["parent", "student"].includes(req.user.role);
+    const status = familyReply ? "submitted" : "responded";
+    const result = await client.query(
+      `INSERT INTO home_school_family_record_messages(id,record_id,tenant_id,author_id,message)
+       VALUES ($1,$2,$3,$4,$5)
+       RETURNING id,record_id,author_id,message,created_at`,
+      [crypto.randomUUID(), record.id, req.user.tenant_id, req.user.id, message],
+    );
+    await client.query(
+      "UPDATE home_school_family_records SET status=$1,updated_at=NOW() WHERE id=$2",
+      [status, record.id],
+    );
+    const recipients = familyReply
+      ? await client.query(
+        `SELECT DISTINCT u.id AS user_id
+         FROM users u
+         WHERE u.tenant_id=$1 AND u.role IN ('teacher','tutor')
+           AND u.educator_approval_status='approved'
+           AND ($2::int IS NULL OR u.id=$2)
+           AND EXISTS (
+               SELECT 1 FROM learning_enrollments e
+               JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
+               JOIN learning_course_staff s ON s.course_id=c.id AND s.staff_user_id=u.id
+               WHERE e.tenant_id=$1 AND e.learner_id=$3 AND e.status='active' AND c.status='published'
+           )`,
+        [req.user.tenant_id, record.assigned_to, record.learner_id],
+      )
+      : await client.query(
+        "SELECT DISTINCT user_id FROM UNNEST($1::int[]) AS recipients(user_id) WHERE user_id<>$2",
+        [[record.guardian_id, record.created_by], req.user.id],
+      );
+    const notifications = await client.query(
+      `INSERT INTO notifications(user_id,title,body)
+       SELECT recipients.user_id,$2,$3 FROM UNNEST($1::int[]) AS recipients(user_id)
+       RETURNING id,user_id,title,body,read_at,created_at`,
+      [recipients.rows.map((row) => row.user_id),
+        familyReply ? "New family reply" : "Educator replied to a family submission",
+        familyReply ? `A family member replied about ${record.title}.` : `An educator replied to ${record.title}.`],
+    );
+    await client.query("COMMIT");
+    saved = { message: result.rows[0], notifications: notifications.rows, status };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, `home_school.family_record.reply.${req.user.role}`, "home_school_family_record", req.params.recordId, {
+    status: saved.status,
+  });
+  for (const notification of saved.notifications) {
+    broadcast({ type: "notification", userId: notification.user_id, notification });
+  }
+  broadcast({ type: "home-family-record-updated", tenantId: req.user.tenant_id });
+  res.status(201).json({ message: saved.message, status: saved.status });
+});
+
+app.get("/api/home-school/family-records/:recordId/files/:uploadId", authenticate, requireRole("parent", "teacher", "tutor", "admin", "system"), async (req, res, next) => {
+  if (!isUuid(req.params.recordId) || !Number.isInteger(Number(req.params.uploadId))) {
+    return res.status(400).json({ error: "A valid record and file are required." });
+  }
+  const record = await canReadHomeFamilyRecord(req, req.params.recordId);
+  if (!record) return res.status(404).json({ error: "Family record not found in your authorized workspace." });
+  const file = await pool.query(
+    `SELECT u.stored_name,u.original_name
+     FROM home_school_family_record_files f
+     JOIN uploads u ON u.id=f.upload_id AND u.tenant_id=$3 AND u.scan_status='clean'
+     WHERE f.record_id=$1 AND f.upload_id=$2`,
+    [req.params.recordId, Number(req.params.uploadId), req.user.tenant_id],
+  );
+  if (!file.rowCount) return res.status(404).json({ error: "Scanned attachment was not found." });
+  res.download(path.join(uploadDirectory, file.rows[0].stored_name), file.rows[0].original_name, (error) => {
+    if (error && !res.headersSent) next(error);
+  });
+});
+
+app.get("/api/family/insights", authenticate, requireRole("parent"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT learner.id AS learner_id,learner.name AS learner_name,
+            (SELECT COUNT(*)::int FROM family_planner_goals goal
+             WHERE goal.tenant_id=$1 AND goal.user_id=$2 AND goal.learner_id=learner.id
+               AND goal.status='active' AND goal.review_date<CURRENT_DATE) AS overdue_goals,
+            (SELECT COUNT(*)::int FROM family_planner_goals goal
+             WHERE goal.tenant_id=$1 AND goal.user_id=$2 AND goal.learner_id=learner.id
+               AND goal.status='active') AS active_goals,
+            (SELECT COUNT(*)::int FROM home_school_family_records record
+             WHERE record.tenant_id=$1 AND record.guardian_id=$2 AND record.learner_id=learner.id
+               AND record.deleted_at IS NULL AND record.status<>'draft') AS shared_records,
+            (SELECT COUNT(*)::int FROM home_school_family_records record
+             WHERE record.tenant_id=$1 AND record.guardian_id=$2 AND record.learner_id=learner.id
+               AND record.deleted_at IS NULL AND record.kind='academic_plan' AND record.status<>'draft') AS academic_plans,
+            (SELECT COUNT(*)::int FROM home_school_family_records record
+             WHERE record.tenant_id=$1 AND record.guardian_id=$2 AND record.learner_id=learner.id
+               AND record.deleted_at IS NULL AND record.kind IN ('material','library') AND record.status<>'draft') AS learning_resources,
+            (SELECT COUNT(*)::int FROM learning_assessment_attempts attempt
+             WHERE attempt.tenant_id=$1 AND attempt.learner_id=learner.id
+               AND attempt.status='pending_review') AS pending_assessments,
+            (SELECT COUNT(*)::int FROM learning_assessment_attempts attempt
+             WHERE attempt.tenant_id=$1 AND attempt.learner_id=learner.id
+               AND attempt.status='teacher_reviewed') AS reviewed_assessments,
+            (SELECT COUNT(*)::int FROM schoolwork_recipients recipient
+             JOIN schoolwork_items item ON item.id=recipient.item_id AND item.tenant_id=recipient.tenant_id
+             WHERE recipient.tenant_id=$1 AND recipient.learner_id=learner.id
+               AND item.status='published') AS assigned_schoolwork
+     FROM family_links link
+     JOIN users learner ON learner.id=link.learner_id AND learner.tenant_id=link.tenant_id
+       AND learner.role='student' AND learner.account_approval_status='approved'
+     WHERE link.tenant_id=$1 AND link.guardian_id=$2 AND link.revoked_at IS NULL
+     ORDER BY learner.name`,
+    [req.user.tenant_id, req.user.id],
+  );
+  res.json({
+    learners: result.rows.map((row) => ({
+      learnerId: row.learner_id,
+      learnerName: row.learner_name,
+      overdueGoals: Number(row.overdue_goals),
+      activeGoals: Number(row.active_goals),
+      sharedRecords: Number(row.shared_records),
+      academicPlans: Number(row.academic_plans),
+      learningResources: Number(row.learning_resources),
+      pendingAssessments: Number(row.pending_assessments),
+      reviewedAssessments: Number(row.reviewed_assessments),
+      assignedSchoolwork: Number(row.assigned_schoolwork),
+    })),
+    notice: "This view summarizes saved family goals, submissions, course-assessment attempts, and assigned schoolwork. It does not infer a diagnosis, predict outcomes, or issue official grades.",
+  });
+});
+
 app.get("/api/state", authenticate, async (req, res) => {
   if (!matchesExpectedAccount(req, res)) return;
   const result = await pool.query(
@@ -3105,23 +5130,15 @@ const studentRewardRuleDefaults = {
 };
 const studentRewardChallengeDefinitions = {
   "lesson-step": { cadence: "DAILY", target: 1, ruleKey: "dailyChallenge", manual: false },
-  "practice-set": { cadence: "DAILY", target: 3, ruleKey: "dailyChallenge", manual: false },
+  "practice-set": { cadence: "DAILY", target: 1, ruleKey: "dailyChallenge", manual: false },
   "study-week": { cadence: "WEEKLY", target: 3, ruleKey: "weeklyChallenge", manual: false },
   "math-accuracy": { cadence: "WEEKLY", target: 80, ruleKey: "skillChallenge", manual: false },
-  "reading-session": { cadence: "DAILY", target: 1, ruleKey: "dailyChallenge", manual: true },
-  "creative-project": { cadence: "WEEKLY", target: 1, ruleKey: "weeklyChallenge", manual: true },
-  "learning-streak": { cadence: "MONTHLY", target: 7, ruleKey: "learningStreak7", manual: true },
-  "family-check-in": { cadence: "WEEKLY", target: 1, ruleKey: "weeklyChallenge", manual: true },
-  "science-experiment": { cadence: "MONTHLY", target: 1, ruleKey: "skillChallenge", manual: true },
-  teamwork: { cadence: "MONTHLY", target: 1, ruleKey: "skillChallenge", manual: true },
+  "learning-streak": { cadence: "MONTHLY", target: 7, ruleKey: "learningStreak7", manual: false },
 };
 const studentRewardCatalog = [
-  { id: "avatar-frame", title: "Star avatar frame", detail: "A sample profile decoration.", cost: 25 },
-  { id: "study-theme", title: "Ocean study theme", detail: "A sample color theme preview.", cost: 40 },
-  { id: "bonus-activity", title: "Bonus learning activity", detail: "A sample activity preview.", cost: 60 },
+  { id: "avatar-frame", title: "Star avatar frame", detail: "Apply a frame to your in-app profile avatar.", cost: 25 },
+  { id: "study-theme", title: "Ocean study theme", detail: "Apply the ocean color theme to your study workspace.", cost: 40 },
 ];
-const samplePracticeAnswerKey = [1, 0, 1];
-
 function studentRewardPeriodKey(cadence, now = new Date()) {
   const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
   if (cadence === "DAILY") return date.toISOString().slice(0, 10);
@@ -3132,18 +5149,11 @@ function studentRewardPeriodKey(cadence, now = new Date()) {
 }
 
 async function ensureStudentRewardAccount(db, user) {
-  const inserted = await db.query(
+  await db.query(
     `INSERT INTO student_reward_accounts(user_id,tenant_id)
-     VALUES ($1,$2) ON CONFLICT (user_id) DO NOTHING RETURNING user_id`,
+     VALUES ($1,$2) ON CONFLICT (user_id) DO NOTHING`,
     [user.id, user.tenant_id],
   );
-  if (inserted.rowCount) {
-    await db.query(
-      `INSERT INTO student_reward_events(id,tenant_id,user_id,event_key,event_type,xp_delta,coin_delta,details)
-       VALUES ($1,$2,$3,'starter-balance','starter_balance',240,45,$4)`,
-      [crypto.randomUUID(), user.tenant_id, user.id, { label: "Sample starter balance" }],
-    );
-  }
 }
 
 async function getStudentRewardPolicy(db, tenantId) {
@@ -3210,6 +5220,32 @@ async function setStudentChallengeProgress(db, user, challengeId, progress, now 
   );
 }
 
+async function recordStudentLearningStreak(db, user, now = new Date()) {
+  const challengeId = "learning-streak";
+  const periodKey = studentRewardPeriodKey(studentRewardChallengeDefinitions[challengeId].cadence, now);
+  const today = now.toISOString().slice(0, 10);
+  const yesterdayDate = new Date(now);
+  yesterdayDate.setUTCDate(yesterdayDate.getUTCDate() - 1);
+  const yesterday = yesterdayDate.toISOString().slice(0, 10);
+  const existing = await db.query(
+    `SELECT progress,last_activity_on FROM student_reward_challenge_progress
+     WHERE user_id=$1 AND tenant_id=$2 AND challenge_id=$3 AND period_key=$4 FOR UPDATE`,
+    [user.id, user.tenant_id, challengeId, periodKey],
+  );
+  const lastDate = existing.rows[0]?.last_activity_on
+    ? new Date(existing.rows[0].last_activity_on).toISOString().slice(0, 10)
+    : "";
+  if (lastDate === today) return;
+  const nextProgress = lastDate === yesterday ? Number(existing.rows[0].progress) + 1 : 1;
+  await db.query(
+    `INSERT INTO student_reward_challenge_progress(user_id,tenant_id,challenge_id,period_key,progress,last_activity_on)
+     VALUES ($1,$2,$3,$4,$5,$6)
+     ON CONFLICT (user_id,challenge_id,period_key) DO UPDATE SET
+       progress=EXCLUDED.progress,last_activity_on=EXCLUDED.last_activity_on`,
+    [user.id, user.tenant_id, challengeId, periodKey, Math.min(7, nextProgress), today],
+  );
+}
+
 async function awardStudentLearningLesson(user, lessonId) {
   const client = await pool.connect();
   let recorded = false;
@@ -3230,7 +5266,11 @@ async function awardStudentLearningLesson(user, lessonId) {
       { label: "Course lesson completed" },
       policy,
     );
-    if (recorded) await addStudentChallengeProgress(client, user, "lesson-step", 1);
+    if (recorded) {
+      await addStudentChallengeProgress(client, user, "lesson-step", 1);
+      await addStudentChallengeProgress(client, user, "study-week", 1);
+      await recordStudentLearningStreak(client, user);
+    }
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
@@ -3285,7 +5325,7 @@ async function awardStudentPracticeAttempt(user, assessmentId, attemptId, autoSc
           policy,
         );
       }
-      await addStudentChallengeProgress(client, user, "practice-set", 3);
+      await addStudentChallengeProgress(client, user, "practice-set", 1);
       const weeklyBest = await client.query(
         `SELECT COALESCE(MAX(a.auto_score),0) AS score
          FROM learning_assessment_attempts a
@@ -3308,9 +5348,9 @@ async function awardStudentPracticeAttempt(user, assessmentId, attemptId, autoSc
 
 async function getStudentRewardSnapshot(db, user) {
   await ensureStudentRewardAccount(db, user);
-  const [accountResult, progressResult, eventResult, metricResult, lifetimeChallengeResult, policy] = await Promise.all([
+  const [accountResult, progressResult, eventResult, metricResult, lifetimeChallengeResult, leaderboardResult, policy] = await Promise.all([
     db.query(
-      "SELECT xp,coins,leaderboard_opt_in FROM student_reward_accounts WHERE user_id=$1 AND tenant_id=$2",
+      "SELECT xp,coins,leaderboard_opt_in,active_cosmetic FROM student_reward_accounts WHERE user_id=$1 AND tenant_id=$2",
       [user.id, user.tenant_id],
     ),
     db.query(
@@ -3325,8 +5365,8 @@ async function getStudentRewardSnapshot(db, user) {
     ),
     db.query(
       `SELECT
-         COUNT(*) FILTER (WHERE event_type='earning' AND details->>'label' IN ('Course lesson completed','Sample lesson completed')) AS lesson_completions,
-         COUNT(*) FILTER (WHERE event_type='earning' AND details->>'label'='Study-plan activity completed') AS study_activities
+         COUNT(*) FILTER (WHERE event_type='earning' AND details->>'label'='Course lesson completed') AS lesson_completions,
+         COUNT(*) FILTER (WHERE event_type='earning' AND details->>'label'='Course practice completed') AS practice_completions
        FROM student_reward_events WHERE user_id=$1 AND tenant_id=$2`,
       [user.id, user.tenant_id],
     ),
@@ -3336,6 +5376,21 @@ async function getStudentRewardSnapshot(db, user) {
        WHERE user_id=$1 AND tenant_id=$2 AND event_type='challenge_claim'
          AND details->>'challengeId' IS NOT NULL`,
       [user.id, user.tenant_id],
+    ),
+    db.query(
+      `SELECT u.id,u.name,a.xp,
+              COALESCE(SUM(GREATEST(e.xp_delta,0)) FILTER (
+                WHERE e.event_type IN ('earning','challenge_claim')
+                  AND e.created_at >= NOW()-INTERVAL '7 days'
+              ),0)::bigint AS weekly_xp
+       FROM student_reward_accounts a
+       JOIN users u ON u.id=a.user_id AND u.tenant_id=a.tenant_id AND u.role='student'
+       LEFT JOIN student_reward_events e ON e.user_id=a.user_id AND e.tenant_id=a.tenant_id
+       WHERE a.tenant_id=$1 AND a.leaderboard_opt_in=true
+       GROUP BY u.id,u.name,a.xp
+       ORDER BY a.xp DESC,u.name
+       LIMIT 50`,
+      [user.tenant_id],
     ),
     getStudentRewardPolicy(db, user.tenant_id),
   ]);
@@ -3366,13 +5421,26 @@ async function getStudentRewardSnapshot(db, user) {
     xp: Number(account.xp),
     coins: Number(account.coins),
     leaderboardOptIn: account.leaderboard_opt_in,
+    activeCosmetic: account.active_cosmetic,
     challengeProgress,
     completedChallenges,
     lifetimeClaimedChallenges: lifetimeChallengeResult.rows.map((row) => row.challenge_id),
     metrics: {
       lessonCompletions: Number(metricResult.rows[0].lesson_completions),
-      studyActivities: Number(metricResult.rows[0].study_activities),
+      practiceCompletions: Number(metricResult.rows[0].practice_completions),
     },
+    leaderboard: leaderboardResult.rows.map((row) => {
+      const nameParts = String(row.name).trim().split(/\s+/).filter(Boolean);
+      const displayName = nameParts.length > 1
+        ? `${nameParts[0]} ${nameParts[nameParts.length - 1][0]}.`
+        : nameParts[0] || "Learner";
+      return {
+        displayName,
+        xp: Number(row.xp),
+        weeklyXp: Number(row.weekly_xp),
+        current: Number(row.id) === Number(user.id),
+      };
+    }),
     redeemedRewards,
     certificates,
     policy,
@@ -3391,154 +5459,76 @@ app.get("/api/student-rewards", authenticate, requireRole("student"), async (req
   res.json(await getStudentRewardSnapshot(pool, req.user));
 });
 
-app.post("/api/student-rewards/actions", authenticate, requireRole("student"), async (req, res) => {
-  const action = String(req.body.action || "");
-  const sourceId = String(req.body.sourceId || "").trim();
-  if (!/^[a-zA-Z0-9._:-]{1,100}$/.test(sourceId)) {
-    return res.status(400).json({ error: "A valid sample activity reference is required." });
+app.put("/api/student-rewards/leaderboard-opt-in", authenticate, requireRole("student"), async (req, res) => {
+  if (typeof req.body.optIn !== "boolean") {
+    return res.status(400).json({ error: "Choose whether to share your leaderboard profile." });
   }
-  const ruleKeys = {
-    lessonComplete: "lesson",
-    studyActivity: "studyActivity",
-    assignmentComplete: "assignmentComplete",
-  };
-  if (action === "lessonComplete" && sourceId !== "sample-linear-equations") {
-    return res.status(400).json({ error: "This sample lesson cannot be rewarded." });
+  const policy = await getStudentRewardPolicy(pool, req.user.tenant_id);
+  if (req.body.optIn && policy.parentApprovalRequired) {
+    return res.status(403).json({ error: "A parent or guardian must provide leaderboard consent." });
   }
-  if (action === "studyActivity") {
-    const planItem = await pool.query(
-      `SELECT 1 FROM app_state s
-       CROSS JOIN LATERAL jsonb_array_elements(
-         CASE WHEN jsonb_typeof(s.value->'planItems')='array' THEN s.value->'planItems' ELSE '[]'::jsonb END
-       ) item
-       WHERE s.user_id=$1 AND s.tenant_id=$2 AND s.key='edupilotLearningDemo'
-         AND item->>'id'=$3 AND item->>'status'='Complete' LIMIT 1`,
-      [req.user.id, req.user.tenant_id, sourceId],
-    );
-    if (!planItem.rowCount) return res.status(409).json({ error: "Complete this saved study-plan activity before earning its reward." });
-  }
-  if (action === "assignmentComplete") {
-    const submission = await pool.query(
-      `SELECT 1 FROM app_state s
-       CROSS JOIN LATERAL jsonb_array_elements(
-         CASE WHEN jsonb_typeof(s.value->'assignments')='array' THEN s.value->'assignments' ELSE '[]'::jsonb END
-       ) item
-       WHERE s.user_id=$1 AND s.tenant_id=$2 AND s.key='edupilotHomeOperations'
-         AND item->>'id'=$3 AND item->>'status' LIKE 'Submitted%'
-         AND jsonb_typeof(item->'submission')='object' LIMIT 1`,
-      [req.user.id, req.user.tenant_id, sourceId],
-    );
-    if (!submission.rowCount) return res.status(409).json({ error: "Submit this saved assignment before earning its reward." });
-  }
-  if (!ruleKeys[action] && action !== "practiceSet") {
-    return res.status(400).json({ error: "This sample reward action is not supported." });
-  }
-  let practiceScore = null;
-  if (action === "practiceSet") {
-    const answers = req.body.answers;
-    if (sourceId !== "sample-equations-practice" || !Array.isArray(answers)
-        || answers.length !== samplePracticeAnswerKey.length
-        || answers.some((answer) => !Number.isInteger(answer) || answer < 0 || answer > 2)) {
-      return res.status(400).json({ error: "Submit all answers to the sample practice set." });
-    }
-    practiceScore = answers.reduce((score, answer, index) => score + Number(answer === samplePracticeAnswerKey[index]), 0);
-  }
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    await ensureStudentRewardAccount(client, req.user);
-    await client.query(
-      "SELECT user_id FROM student_reward_accounts WHERE user_id=$1 AND tenant_id=$2 FOR UPDATE",
-      [req.user.id, req.user.tenant_id],
-    );
-    const policy = await getStudentRewardPolicy(client, req.user.tenant_id);
-    if (action === "practiceSet") {
-      const recorded = await addStudentRewardEvent(
-        client, req.user, `${action}:${sourceId}`, "earning", "practiceSet", { label: "Sample practice set" }, policy,
-      );
-      if (recorded) {
-        if (practiceScore >= 2) {
-          await addStudentRewardEvent(client, req.user, `quizPassed:${sourceId}`, "earning", "quizPassed", { label: "Sample practice passed" }, policy);
-        }
-        if (practiceScore / samplePracticeAnswerKey.length > 0.9) {
-          await addStudentRewardEvent(client, req.user, `scoreAbove90:${sourceId}`, "earning", "scoreAbove90", { label: "Perfect sample practice score" }, policy);
-        }
-        await addStudentChallengeProgress(client, req.user, "practice-set", 3);
-        await addStudentChallengeProgress(client, req.user, "math-accuracy", Math.min(80, Math.round((practiceScore / samplePracticeAnswerKey.length) * 100)));
-      }
-    } else {
-      const ruleKey = ruleKeys[action];
-      const recorded = await addStudentRewardEvent(
-        client,
-        req.user,
-        `${action}:${sourceId}`,
-        "earning",
-        ruleKey,
-        { label: action === "lessonComplete" ? "Sample lesson completed" : action === "studyActivity" ? "Study-plan activity completed" : "Sample assignment submitted" },
-        policy,
-      );
-      if (recorded && action === "lessonComplete") await addStudentChallengeProgress(client, req.user, "lesson-step", 1);
-      if (recorded && action === "studyActivity") await addStudentChallengeProgress(client, req.user, "study-week", 1);
-    }
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-  await audit(req, "student_reward.earn", "student_reward_account", String(req.user.id), { action, sourceId });
+  await ensureStudentRewardAccount(pool, req.user);
+  await pool.query(
+    "UPDATE student_reward_accounts SET leaderboard_opt_in=$1,updated_at=NOW() WHERE user_id=$2 AND tenant_id=$3",
+    [req.body.optIn, req.user.id, req.user.tenant_id],
+  );
+  await audit(req, "student_reward.leaderboard_consent", "student_reward_account", String(req.user.id), { optIn: req.body.optIn });
+  broadcastStudentRewardChange(req.user);
   res.json(await getStudentRewardSnapshot(pool, req.user));
 });
 
-app.post("/api/student-rewards/challenges/:challengeId/progress", authenticate, requireRole("student"), async (req, res) => {
-  const challengeId = String(req.params.challengeId);
-  const definition = studentRewardChallengeDefinitions[challengeId];
-  if (!definition?.manual) return res.status(400).json({ error: "This challenge progresses from learning activity." });
+app.get("/api/family/leaderboard-consent", authenticate, requireRole("parent"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT u.id AS learner_id,u.name AS learner_name,
+            COALESCE(a.leaderboard_opt_in,false) AS opted_in
+     FROM family_links f
+     JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id AND u.role='student'
+     LEFT JOIN student_reward_accounts a ON a.user_id=u.id AND a.tenant_id=u.tenant_id
+     WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.revoked_at IS NULL
+     ORDER BY f.created_at DESC`,
+    [req.user.tenant_id, req.user.id],
+  );
+  res.json({ learners: result.rows });
+});
+
+app.put("/api/family/leaderboard-consent/:learnerId", authenticate, requireRole("parent"), async (req, res) => {
+  const learnerId = Number(req.params.learnerId);
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1 || typeof req.body.optIn !== "boolean") {
+    return res.status(400).json({ error: "A valid linked learner and consent choice are required." });
+  }
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    await ensureStudentRewardAccount(client, req.user);
-    await client.query(
-      "SELECT user_id FROM student_reward_accounts WHERE user_id=$1 AND tenant_id=$2 FOR UPDATE",
-      [req.user.id, req.user.tenant_id],
+    const linkedLearner = await client.query(
+      `SELECT u.id,u.tenant_id,u.name
+       FROM family_links f
+       JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id AND u.role='student'
+       WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.learner_id=$3 AND f.revoked_at IS NULL
+       FOR UPDATE OF f`,
+      [req.user.tenant_id, req.user.id, learnerId],
     );
-    const periodKey = studentRewardPeriodKey(definition.cadence);
-    const progress = await client.query(
-      `SELECT progress,last_activity_on FROM student_reward_challenge_progress
-       WHERE user_id=$1 AND challenge_id=$2 AND period_key=$3 FOR UPDATE`,
-      [req.user.id, challengeId, periodKey],
-    );
-    const currentCount = Number(progress.rows[0]?.progress ?? 0);
-    const lastDate = progress.rows[0]?.last_activity_on
-      ? new Date(progress.rows[0].last_activity_on).toISOString().slice(0, 10)
-      : "";
-    const today = new Date().toISOString().slice(0, 10);
-    if (currentCount >= definition.target || (challengeId === "learning-streak" && lastDate === today)) {
+    if (!linkedLearner.rowCount) {
       await client.query("ROLLBACK");
-      return res.status(409).json({ error: "This challenge has already been logged for the current period or day." });
-    }
-    let nextCount = currentCount + 1;
-    if (challengeId === "learning-streak") {
-      const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-      if (lastDate && lastDate !== yesterday) nextCount = 1;
+      return res.status(404).json({ error: "Active linked learner not found." });
     }
     await client.query(
-      `INSERT INTO student_reward_challenge_progress(user_id,tenant_id,challenge_id,period_key,progress,last_activity_on)
-       VALUES ($1,$2,$3,$4,$5,CURRENT_DATE)
-       ON CONFLICT (user_id,challenge_id,period_key) DO UPDATE SET
-         progress=EXCLUDED.progress,last_activity_on=CURRENT_DATE`,
-      [req.user.id, req.user.tenant_id, challengeId, periodKey, Math.min(definition.target, nextCount)],
+      `INSERT INTO student_reward_accounts(user_id,tenant_id,leaderboard_opt_in)
+       VALUES ($1,$2,$3)
+       ON CONFLICT (user_id) DO UPDATE SET
+         leaderboard_opt_in=EXCLUDED.leaderboard_opt_in,updated_at=NOW()`,
+      [learnerId, req.user.tenant_id, req.body.optIn],
     );
     await client.query("COMMIT");
+    await audit(req, "student_reward.leaderboard_consent", "student_reward_account", String(learnerId), { optIn: req.body.optIn });
+    broadcast({ type: "student-leaderboard-updated", tenantId: req.user.tenant_id });
+    broadcast({ type: "student-rewards-updated", userId: learnerId });
+    res.json({ learnerId, optedIn: req.body.optIn });
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
   } finally {
     client.release();
   }
-  await audit(req, "student_reward.challenge_progress", "student_reward_account", String(req.user.id), { challengeId });
-  res.json(await getStudentRewardSnapshot(pool, req.user));
 });
 
 app.post("/api/student-rewards/challenges/:challengeId/claim", authenticate, requireRole("student"), async (req, res) => {
@@ -3573,12 +5563,7 @@ app.post("/api/student-rewards/challenges/:challengeId/claim", authenticate, req
       "practice-set": "Try guided practice",
       "study-week": "Complete study activities",
       "math-accuracy": "Build practice accuracy",
-      "reading-session": "Log a reading session",
-      "creative-project": "Share a creative project",
       "learning-streak": "Keep a seven-day learning streak",
-      "family-check-in": "Complete a family check-in",
-      "science-experiment": "Explore a science activity",
-      teamwork: "Practise collaboration",
     };
     await addStudentRewardEvent(
       client,
@@ -3589,7 +5574,9 @@ app.post("/api/student-rewards/challenges/:challengeId/claim", authenticate, req
       {
         label: `Challenge claimed: ${challengeTitles[challengeId]}`,
         challengeId,
-        certificateTitle: policy.certificatePreviews ? challengeTitles[challengeId] : null,
+        certificateTitle: policy.certificatePreviews
+          ? `Non-credit challenge completion: ${challengeTitles[challengeId]}`
+          : null,
       },
       policy,
     );
@@ -3606,12 +5593,13 @@ app.post("/api/student-rewards/challenges/:challengeId/claim", authenticate, req
     client.release();
   }
   await audit(req, "student_reward.challenge_claim", "student_reward_account", String(req.user.id), { challengeId });
+  broadcastStudentRewardChange(req.user);
   res.json(await getStudentRewardSnapshot(pool, req.user));
 });
 
 app.post("/api/student-rewards/redemptions", authenticate, requireRole("student"), async (req, res) => {
   const reward = studentRewardCatalog.find((item) => item.id === req.body.rewardId);
-  if (!reward) return res.status(400).json({ error: "Choose an available demo reward." });
+  if (!reward) return res.status(400).json({ error: "Choose an available in-app reward." });
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -3626,11 +5614,11 @@ app.post("/api/student-rewards/redemptions", authenticate, requireRole("student"
     );
     if (existing.rowCount) {
       await client.query("ROLLBACK");
-      return res.status(409).json({ error: "This demo reward has already been redeemed." });
+      return res.status(409).json({ error: "This in-app reward has already been redeemed." });
     }
     if (Number(account.rows[0].coins) < reward.cost) {
       await client.query("ROLLBACK");
-      return res.status(409).json({ error: "You do not have enough demo coins for this reward." });
+      return res.status(409).json({ error: "You do not have enough coins for this reward." });
     }
     await client.query(
       `INSERT INTO student_reward_events(id,tenant_id,user_id,event_key,event_type,coin_delta,details)
@@ -3638,8 +5626,8 @@ app.post("/api/student-rewards/redemptions", authenticate, requireRole("student"
       [crypto.randomUUID(), req.user.tenant_id, req.user.id, `store:${reward.id}`, -reward.cost, { rewardId: reward.id, label: reward.title }],
     );
     await client.query(
-      "UPDATE student_reward_accounts SET coins=coins-$1,updated_at=NOW() WHERE user_id=$2 AND tenant_id=$3",
-      [reward.cost, req.user.id, req.user.tenant_id],
+      "UPDATE student_reward_accounts SET coins=coins-$1,active_cosmetic=$2,updated_at=NOW() WHERE user_id=$3 AND tenant_id=$4",
+      [reward.cost, reward.id, req.user.id, req.user.tenant_id],
     );
     await client.query("COMMIT");
   } catch (error) {
@@ -3649,6 +5637,30 @@ app.post("/api/student-rewards/redemptions", authenticate, requireRole("student"
     client.release();
   }
   await audit(req, "student_reward.redeem", "student_reward_account", String(req.user.id), { rewardId: reward.id, cost: reward.cost });
+  broadcastStudentRewardChange(req.user);
+  res.json(await getStudentRewardSnapshot(pool, req.user));
+});
+
+app.put("/api/student-rewards/active-unlock", authenticate, requireRole("student"), async (req, res) => {
+  const rewardId = String(req.body.rewardId || "");
+  if (rewardId !== "none" && !studentRewardCatalog.some((reward) => reward.id === rewardId)) {
+    return res.status(400).json({ error: "Choose an available in-app reward." });
+  }
+  await ensureStudentRewardAccount(pool, req.user);
+  if (rewardId !== "none") {
+    const purchased = await pool.query(
+      `SELECT 1 FROM student_reward_events
+       WHERE user_id=$1 AND tenant_id=$2 AND event_key=$3 AND event_type='store_redemption'`,
+      [req.user.id, req.user.tenant_id, `store:${rewardId}`],
+    );
+    if (!purchased.rowCount) return res.status(409).json({ error: "Redeem this reward before activating it." });
+  }
+  await pool.query(
+    "UPDATE student_reward_accounts SET active_cosmetic=$1,updated_at=NOW() WHERE user_id=$2 AND tenant_id=$3",
+    [rewardId, req.user.id, req.user.tenant_id],
+  );
+  await audit(req, "student_reward.unlock.activate", "student_reward_account", String(req.user.id), { rewardId });
+  broadcastStudentRewardChange(req.user);
   res.json(await getStudentRewardSnapshot(pool, req.user));
 });
 
@@ -3679,6 +5691,7 @@ app.put("/api/student-rewards/policy", authenticate, requireRole("admin"), async
     [req.user.tenant_id, rules, req.body.parentApprovalRequired, req.body.certificatePreviews, req.user.id],
   );
   await audit(req, "student_reward.policy.update", "student_reward_policy", String(req.user.tenant_id));
+  broadcast({ type: "student-rewards-policy-updated", tenantId: req.user.tenant_id });
   res.json(await getStudentRewardPolicy(pool, req.user.tenant_id));
 });
 
@@ -3700,6 +5713,8 @@ async function findAccessibleLiveClass(classId, user) {
   );
   return result.rows[0] || null;
 }
+
+app.use("/api/live", authenticate, requirePlanEntitlement("live-learning"));
 
 app.get("/api/live/classes", authenticate, requireRole("student", "parent", "teacher", "tutor", "admin", "system"), async (req, res) => {
   const result = await pool.query(
@@ -4209,6 +6224,150 @@ function validateLearningQuestions(questions) {
   );
 }
 
+const editablePublicPageSlugs = new Set(["public-about", "public-pricing", "public-contact"]);
+const publicInquiryTopics = new Set(["Programs", "Curriculum", "Family learning", "Educator workspace"]);
+const publicInquiryLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+});
+
+app.get("/api/public/site-content", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const result = await pool.query(
+    "SELECT slug,title,intro,cards,updated_at AS \"updatedAt\" FROM public_site_pages",
+  );
+  const pages = Object.fromEntries(result.rows.map((page) => [page.slug, page]));
+  res.json({
+    pages,
+    planOffers: publicPlanOffers,
+    paymentInstructions: jazzcashCheckoutEnabled
+      ? "Complete payment in the JazzCash sandbox. Access begins only after the server verifies the signed payment response."
+      : jazzcashPaymentInstructions,
+    onlineCheckoutEnabled: jazzcashCheckoutEnabled,
+  });
+});
+
+app.post("/api/public/inquiries", publicInquiryLimiter, async (req, res) => {
+  const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  const topic = typeof req.body?.topic === "string" ? req.body.topic.trim() : "";
+  const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+  if (!name || name.length > 80 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254
+    || !publicInquiryTopics.has(topic) || !message || message.length > 500) {
+    return res.status(400).json({ error: "Enter a valid name, email, topic, and message." });
+  }
+  const result = await pool.query(
+    `INSERT INTO public_inquiries(id,name,email,topic,message)
+     VALUES ($1,$2,$3,$4,$5)
+     RETURNING id,status,created_at AS "createdAt"`,
+    [crypto.randomUUID(), name, email, topic, message],
+  );
+  let emailDelivery = "not_configured";
+  let providerReference = null;
+  if (process.env.SMTP_HOST && contactEmailTo) {
+    try {
+      const delivery = await sendNotificationEmail(
+        contactEmailTo,
+        `EduPilot public inquiry · ${topic}`,
+        `A public inquiry was submitted.\n\nName: ${name}\nEmail: ${email}\nTopic: ${topic}\nReference: ${result.rows[0].id}\n\nMessage:\n${message}`,
+      );
+      emailDelivery = "sent";
+      providerReference = delivery.messageId || null;
+    } catch (error) {
+      emailDelivery = "failed";
+      console.error(`[public-inquiry] SMTP delivery failed for inquiry ${result.rows[0].id}: ${error.message}`);
+    }
+  }
+  await pool.query(
+    `INSERT INTO public_inquiry_email_deliveries(inquiry_id,status,provider_reference)
+     VALUES ($1,$2,$3)`,
+    [result.rows[0].id, emailDelivery, providerReference],
+  );
+  res.status(201).json({ inquiry: result.rows[0], emailDelivery });
+});
+
+app.get("/api/admin/public-site", authenticate, requireRole("system"), async (req, res) => {
+  const [pages, inquiries] = await Promise.all([
+    pool.query(
+      "SELECT slug,title,intro,cards,updated_at AS \"updatedAt\" FROM public_site_pages",
+    ),
+    pool.query(
+      `SELECT i.id,i.name,i.email,i.topic,i.message,i.status,i.created_at AS "createdAt",
+              i.reviewed_at AS "reviewedAt",
+              (SELECT d.status FROM public_inquiry_email_deliveries d
+               WHERE d.inquiry_id=i.id ORDER BY d.attempted_at DESC,d.id DESC LIMIT 1) AS "emailDelivery"
+       FROM public_inquiries i ORDER BY i.created_at DESC LIMIT 100`,
+    ),
+  ]);
+  res.set("Cache-Control", "no-store");
+  res.json({
+    pages: Object.fromEntries(pages.rows.map((page) => [page.slug, page])),
+    inquiries: inquiries.rows,
+  });
+});
+
+app.put("/api/admin/public-site/pages/:slug", authenticate, requireRole("system"), async (req, res) => {
+  const { slug } = req.params;
+  const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+  const title = typeof body.title === "string" ? body.title.trim() : "";
+  const intro = typeof body.intro === "string" ? body.intro.trim() : "";
+  const cards = body.cards;
+  const validCards = Array.isArray(cards) && cards.length <= 6 && cards.every((card) =>
+    Array.isArray(card) && card.length >= 2 && card.length <= 3
+    && typeof card[0] === "string" && card[0].trim().length > 0 && card[0].trim().length <= 80
+    && typeof card[1] === "string" && card[1].trim().length > 0 && card[1].trim().length <= 240
+    && (card[2] === undefined || (typeof card[2] === "string" && card[2].trim().length <= 80)),
+  );
+  if (!editablePublicPageSlugs.has(slug) || !title || title.length > 120 || !intro || intro.length > 400 || !validCards) {
+    return res.status(400).json({ error: "Check the page, headline, introduction, and feature cards." });
+  }
+  const normalizedCards = cards.map(([cardTitle, detail, note = "Explore"]) => [
+    cardTitle.trim(), detail.trim(), note.trim() || "Explore",
+  ]);
+  const result = await pool.query(
+    `INSERT INTO public_site_pages(slug,title,intro,cards,updated_by,updated_at)
+     VALUES ($1,$2,$3,$4,$5,NOW())
+     ON CONFLICT (slug) DO UPDATE SET
+       title=EXCLUDED.title,intro=EXCLUDED.intro,cards=EXCLUDED.cards,
+       updated_by=EXCLUDED.updated_by,updated_at=NOW()
+     RETURNING slug,title,intro,cards,updated_at AS "updatedAt"`,
+    [slug, title, intro, JSON.stringify(normalizedCards), req.user.id],
+  );
+  await audit(req, "public_site.page.update", "public_site_page", slug, { cardCount: normalizedCards.length });
+  res.json({ page: result.rows[0] });
+});
+
+app.delete("/api/admin/public-site/pages/:slug", authenticate, requireRole("system"), async (req, res) => {
+  const { slug } = req.params;
+  if (!editablePublicPageSlugs.has(slug)) return res.status(400).json({ error: "This public page cannot be reset." });
+  await pool.query("DELETE FROM public_site_pages WHERE slug=$1", [slug]);
+  await audit(req, "public_site.page.reset", "public_site_page", slug);
+  res.json({ reset: true, slug });
+});
+
+app.patch("/api/admin/public-site/inquiries/:inquiryId", authenticate, requireRole("system"), async (req, res) => {
+  const { inquiryId } = req.params;
+  const status = typeof req.body?.status === "string" ? req.body.status : "";
+  if (!isLearningUuid(inquiryId) || !["new", "reviewed", "archived"].includes(status)) {
+    return res.status(400).json({ error: "Choose a valid inquiry and status." });
+  }
+  const result = await pool.query(
+    `UPDATE public_inquiries SET status=$2,
+       reviewed_by=CASE WHEN $2='reviewed' THEN $3 WHEN $2='new' THEN NULL ELSE reviewed_by END,
+       reviewed_at=CASE WHEN $2='reviewed' THEN COALESCE(reviewed_at,NOW()) WHEN $2='new' THEN NULL ELSE reviewed_at END
+     WHERE id=$1
+     RETURNING id,status,reviewed_at AS "reviewedAt"`,
+    [inquiryId, status, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Inquiry not found." });
+  await audit(req, "public_site.inquiry.status", "public_inquiry", inquiryId, { status });
+  res.json({ inquiry: result.rows[0] });
+});
+
+app.use("/api/learning", authenticate, requirePlanEntitlement("academy-core"));
+
 app.get("/api/learning/courses", authenticate, async (req, res) => {
   const result = await pool.query(
     `SELECT c.id,c.created_by,c.course_code,c.title,c.subject,c.grade,c.curriculum,c.description,
@@ -4300,6 +6459,12 @@ app.get("/api/learning/courses/:courseId", authenticate, async (req, res) => {
   const showContent = isStaff || course.enrolled;
   const lessons = await pool.query(
     `SELECT l.id,l.sequence_number,l.title,l.summary,l.objectives,l.estimated_minutes,l.status,
+            CASE WHEN $3 THEN l.source_label ELSE '' END AS source_label,
+            CASE WHEN $3 THEN l.source_url ELSE '' END AS source_url,
+            CASE WHEN $3 THEN l.source_edition ELSE '' END AS source_edition,
+            CASE WHEN $3 THEN l.source_page ELSE '' END AS source_page,
+            CASE WHEN $3 THEN l.license_reference ELSE '' END AS license_reference,
+            CASE WHEN $3 THEN l.provenance_note ELSE '' END AS provenance_note,
             CASE WHEN $3 THEN l.content ELSE NULL END AS content,
             COALESCE(lp.status,'not_started') AS progress_status
      FROM learning_lessons l
@@ -4338,6 +6503,7 @@ app.post("/api/learning/courses/:courseId/enroll", authenticate, requireRole("st
   );
   await audit(req, "learning.course.enroll", "learning_course", courseId);
   broadcast({ type: "learning-progress-updated", userId: req.user.id });
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
   res.status(201).json({ enrollment: result.rows[0] });
 });
 
@@ -4371,6 +6537,7 @@ app.post("/api/learning/courses/:courseId/lessons/:lessonId/progress", authentic
     rewardRecorded,
   });
   broadcast({ type: "learning-progress-updated", userId: req.user.id });
+  if (rewardRecorded) broadcastStudentRewardChange(req.user);
   res.json({
     progress: result.rows[0],
     rewardRecorded,
@@ -4384,13 +6551,32 @@ app.post("/api/learning/courses/:courseId/lessons", authenticate, requireRole("c
   const title = learningText(req.body.title, 180);
   const content = learningText(req.body.content, 20000);
   const summary = learningText(req.body.summary, 1000);
+  const metadataText = (value) => typeof value === "string" ? value.trim() : "";
+  const sourceLabel = metadataText(req.body.sourceLabel);
+  const sourceUrl = metadataText(req.body.sourceUrl);
+  const sourceEdition = metadataText(req.body.sourceEdition);
+  const sourcePage = metadataText(req.body.sourcePage);
+  const licenseReference = metadataText(req.body.licenseReference);
+  const provenanceNote = metadataText(req.body.provenanceNote);
+  let validSourceUrl = true;
+  if (sourceUrl) {
+    try {
+      const parsed = new URL(sourceUrl);
+      validSourceUrl = parsed.protocol === "https:" && Boolean(parsed.hostname);
+    } catch {
+      validSourceUrl = false;
+    }
+  }
   const objectives = Array.isArray(req.body.objectives)
     ? req.body.objectives.map((item) => learningText(item, 240)).filter(Boolean).slice(0, 20)
     : [];
   const minutes = Number(req.body.estimatedMinutes || 10);
   if (!isLearningUuid(courseId) || !Number.isInteger(sequence) || sequence < 1 || !title || !content ||
-      !Number.isInteger(minutes) || minutes < 1 || minutes > 240) {
-    return res.status(400).json({ error: "Valid course, sequence, title, lesson content, and estimated time are required." });
+      !Number.isInteger(minutes) || minutes < 1 || minutes > 240
+      || sourceLabel.length > 180 || sourceEdition.length > 160 || sourcePage.length > 120
+      || licenseReference.length > 1000 || provenanceNote.length > 1200
+      || sourceUrl.length > 1000 || !validSourceUrl) {
+    return res.status(400).json({ error: "Provide valid lesson content and time; source metadata must fit its field limits and any source URL must use HTTPS." });
   }
   if (!await canManageLearningCourse(req, courseId)) return res.status(404).json({ error: "Course not found or not editable." });
   const course = await pool.query("SELECT status FROM learning_courses WHERE id=$1 AND tenant_id=$2", [courseId, req.user.tenant_id]);
@@ -4400,10 +6586,15 @@ app.post("/api/learning/courses/:courseId/lessons", authenticate, requireRole("c
   try {
     const result = await pool.query(
       `INSERT INTO learning_lessons
-         (id,course_id,tenant_id,sequence_number,title,summary,content,objectives,estimated_minutes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)
+         (id,course_id,tenant_id,sequence_number,title,summary,content,objectives,estimated_minutes,
+          source_label,source_url,source_edition,source_page,license_reference,provenance_note)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15)
        RETURNING id,sequence_number,title,summary,objectives,estimated_minutes,status`,
-      [crypto.randomUUID(), courseId, req.user.tenant_id, sequence, title, summary, content, JSON.stringify(objectives), minutes],
+      [
+        crypto.randomUUID(), courseId, req.user.tenant_id, sequence, title, summary, content,
+        JSON.stringify(objectives), minutes, sourceLabel, sourceUrl, sourceEdition, sourcePage,
+        licenseReference, provenanceNote,
+      ],
     );
     await audit(req, "learning.lesson.create", "learning_course", courseId, { lessonId: result.rows[0].id });
     res.status(201).json({ lesson: result.rows[0] });
@@ -4492,6 +6683,8 @@ app.post("/api/learning/courses/:courseId/publish", authenticate, requireRole("c
     );
     await client.query("COMMIT");
     await audit(req, "learning.course.publish", "learning_course", courseId);
+    broadcast({ type: "learning-course-updated", tenantId: req.user.tenant_id });
+    broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
     res.json({ course: published.rows[0] });
   } catch (error) {
     await client.query("ROLLBACK");
@@ -4527,7 +6720,7 @@ app.post("/api/learning/courses/:courseId/public-listing", authenticate, require
   res.json({ course: updated.rows[0] });
 });
 
-app.post("/api/learning/courses/:courseId/staff", authenticate, requireRole("admin"), async (req, res) => {
+app.post("/api/learning/courses/:courseId/staff", authenticate, requireRole("admin", "system"), async (req, res) => {
   const { courseId } = req.params;
   const staffUserId = Number(req.body.staffUserId);
   if (!isLearningUuid(courseId) || !Number.isInteger(staffUserId) || staffUserId < 1) {
@@ -4538,6 +6731,7 @@ app.post("/api/learning/courses/:courseId/staff", authenticate, requireRole("adm
      SELECT c.id,u.id,$4
      FROM learning_courses c JOIN users u ON u.id=$2 AND u.tenant_id=c.tenant_id
      WHERE c.id=$1 AND c.tenant_id=$3 AND u.role IN ('teacher','tutor')
+       AND u.educator_approval_status='approved'
      ON CONFLICT (course_id,staff_user_id)
      DO UPDATE SET assigned_by=EXCLUDED.assigned_by,assigned_at=NOW()
      RETURNING course_id,staff_user_id`,
@@ -4545,6 +6739,8 @@ app.post("/api/learning/courses/:courseId/staff", authenticate, requireRole("adm
   );
   if (!result.rowCount) return res.status(404).json({ error: "Course or eligible same-tenant teacher was not found." });
   await audit(req, "learning.course.staff.assign", "learning_course", courseId, { staffUserId });
+  broadcast({ type: "learning-course-updated", tenantId: req.user.tenant_id });
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
   res.status(201).json({ assignment: result.rows[0] });
 });
 
@@ -4556,6 +6752,573 @@ app.get("/api/learning/staff", authenticate, requireRole("admin"), async (req, r
     [req.user.tenant_id],
   );
   res.json({ staff: result.rows });
+});
+
+app.get("/api/learning/roster", authenticate, requireRole("teacher", "tutor", "admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT c.id AS course_id,c.title AS course_title,c.subject,c.grade,
+            e.id AS enrollment_id,e.status AS enrollment_status,e.enrolled_at,
+            u.id AS learner_id,u.name AS learner_name,u.email AS learner_email
+     FROM learning_courses c
+     JOIN learning_enrollments e ON e.course_id=c.id AND e.tenant_id=c.tenant_id
+     JOIN users u ON u.id=e.learner_id AND u.tenant_id=c.tenant_id
+     WHERE c.tenant_id=$1 AND c.status='published'
+       AND u.role='student' AND u.account_approval_status='approved'
+       AND ($2 IN ('admin','system') OR EXISTS (
+         SELECT 1 FROM learning_course_staff s
+         WHERE s.course_id=c.id AND s.staff_user_id=$3
+       ))
+     ORDER BY c.title,u.name`,
+    [req.user.tenant_id, req.user.role, req.user.id],
+  );
+  res.json({ roster: result.rows });
+});
+
+app.get("/api/academy/operations/overview", authenticate, requireRole("admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT
+       (SELECT COUNT(*)::int FROM users WHERE tenant_id=$1 AND role='student'
+          AND account_approval_status='approved') AS learners,
+       (SELECT COUNT(*)::int FROM users WHERE tenant_id=$1 AND role IN ('teacher','tutor')
+          AND account_approval_status='approved') AS educators,
+       (SELECT COUNT(*)::int FROM learning_courses WHERE tenant_id=$1 AND status='published') AS published_courses,
+       (SELECT COUNT(*)::int FROM learning_enrollments e
+          JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
+          WHERE e.tenant_id=$1 AND e.status='active') AS active_enrollments,
+       (SELECT COUNT(*)::int FROM learning_assessment_attempts a
+          WHERE a.tenant_id=$1 AND a.status IN ('pending_review','needs_revision')) AS pending_assessment_reviews,
+       (SELECT COUNT(*)::int FROM schoolwork_submissions s
+          JOIN schoolwork_items i ON i.id=s.item_id AND i.tenant_id=$1
+          WHERE s.status='submitted') AS pending_schoolwork_reviews,
+       (SELECT COUNT(*)::int FROM learning_curriculum_objectives
+          WHERE tenant_id=$1 AND status='in_review')
+       + (SELECT COUNT(*)::int FROM learning_question_bank
+          WHERE tenant_id=$1 AND status='in_review')
+       + (SELECT COUNT(*)::int FROM learning_assessment_blueprints
+          WHERE tenant_id=$1 AND status='in_review') AS pending_academic_approvals`,
+    [req.user.tenant_id],
+  );
+  res.json({ overview: result.rows[0] });
+});
+
+app.get("/api/academy/operations/candidates", authenticate, requireRole("admin", "system"), async (req, res) => {
+  const [courses, learners, staff] = await Promise.all([
+    pool.query(
+      `SELECT id,title,subject,grade FROM learning_courses
+       WHERE tenant_id=$1 AND status='published' ORDER BY title`,
+      [req.user.tenant_id],
+    ),
+    pool.query(
+      `SELECT id,name,email FROM users
+       WHERE tenant_id=$1 AND role='student' AND account_approval_status='approved'
+       ORDER BY name`,
+      [req.user.tenant_id],
+    ),
+    pool.query(
+      `SELECT id,name,email,role FROM users
+       WHERE tenant_id=$1 AND role IN ('teacher','tutor') AND account_approval_status='approved'
+       ORDER BY name`,
+      [req.user.tenant_id],
+    ),
+  ]);
+  res.json({ courses: courses.rows, learners: learners.rows, staff: staff.rows });
+});
+
+app.get("/api/academy/operations/enrollments", authenticate, requireRole("admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT e.id,e.status,e.enrolled_at,e.updated_at,c.id AS course_id,c.title AS course_title,
+            c.subject,c.grade,u.id AS learner_id,u.name AS learner_name,u.email AS learner_email
+     FROM learning_enrollments e
+     JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
+     JOIN users u ON u.id=e.learner_id AND u.tenant_id=e.tenant_id
+     WHERE e.tenant_id=$1
+     ORDER BY e.updated_at DESC,e.id`,
+    [req.user.tenant_id],
+  );
+  res.json({ enrollments: result.rows });
+});
+
+app.post("/api/academy/operations/enrollments", authenticate, requireRole("admin", "system"), async (req, res) => {
+  const courseId = String(req.body.courseId || "");
+  const learnerId = Number(req.body.learnerId);
+  if (!isLearningUuid(courseId) || !Number.isInteger(learnerId) || learnerId < 1) {
+    return res.status(400).json({ error: "Select a valid published course and approved learner." });
+  }
+  const result = await pool.query(
+    `INSERT INTO learning_enrollments(id,tenant_id,course_id,learner_id,status)
+     SELECT $1,c.tenant_id,c.id,u.id,'active'
+     FROM learning_courses c
+     JOIN users u ON u.id=$3 AND u.tenant_id=c.tenant_id
+       AND u.role='student' AND u.account_approval_status='approved'
+     WHERE c.id=$2 AND c.tenant_id=$4 AND c.status='published'
+     ON CONFLICT (course_id,learner_id)
+     DO UPDATE SET status='active',updated_at=NOW()
+     RETURNING id,course_id,learner_id,status,enrolled_at`,
+    [crypto.randomUUID(), courseId, learnerId, req.user.tenant_id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Published course or approved same-tenant learner was not found." });
+  await audit(req, "academy.enrollment.activate", "learning_enrollment", result.rows[0].id, { courseId, learnerId });
+  broadcast({ type: "learning-progress-updated", userId: learnerId });
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.status(201).json({ enrollment: result.rows[0] });
+});
+
+app.patch("/api/academy/operations/enrollments/:enrollmentId", authenticate, requireRole("admin", "system"), async (req, res) => {
+  const status = String(req.body.status || "");
+  if (!isLearningUuid(req.params.enrollmentId) || !["active", "withdrawn"].includes(status)) {
+    return res.status(400).json({ error: "Choose active or withdrawn for a valid enrollment." });
+  }
+  const result = await pool.query(
+    `UPDATE learning_enrollments e SET status=$1,updated_at=NOW()
+     FROM learning_courses c,users u
+     WHERE e.id=$2 AND e.tenant_id=$3 AND c.id=e.course_id AND c.tenant_id=e.tenant_id
+       AND u.id=e.learner_id AND u.tenant_id=e.tenant_id
+       AND ($1='withdrawn' OR (c.status='published' AND u.role='student'
+         AND u.account_approval_status='approved'))
+     RETURNING e.id,e.course_id,e.learner_id,e.status,e.updated_at`,
+    [status, req.params.enrollmentId, req.user.tenant_id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Enrollment not found or cannot be activated." });
+  await audit(req, `academy.enrollment.${status}`, "learning_enrollment", result.rows[0].id, {
+    courseId: result.rows[0].course_id,
+    learnerId: result.rows[0].learner_id,
+  });
+  broadcast({ type: "learning-progress-updated", userId: result.rows[0].learner_id });
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.json({ enrollment: result.rows[0] });
+});
+
+app.get("/api/academy/operations/staff-assignments", authenticate, requireRole("admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT s.course_id,c.title AS course_title,c.subject,c.grade,s.staff_user_id,
+            u.name AS staff_name,u.email AS staff_email,u.role AS staff_role,s.assigned_at
+     FROM learning_course_staff s
+     JOIN learning_courses c ON c.id=s.course_id AND c.tenant_id=$1
+     JOIN users u ON u.id=s.staff_user_id AND u.tenant_id=c.tenant_id
+     ORDER BY c.title,u.name`,
+    [req.user.tenant_id],
+  );
+  res.json({ assignments: result.rows });
+});
+
+app.delete("/api/learning/courses/:courseId/staff/:staffUserId", authenticate, requireRole("admin", "system"), async (req, res) => {
+  const staffUserId = Number(req.params.staffUserId);
+  if (!isLearningUuid(req.params.courseId) || !Number.isInteger(staffUserId) || staffUserId < 1) {
+    return res.status(400).json({ error: "A valid course and staff user are required." });
+  }
+  const result = await pool.query(
+    `DELETE FROM learning_course_staff s
+     USING learning_courses c
+     WHERE s.course_id=c.id AND c.id=$1 AND c.tenant_id=$2 AND s.staff_user_id=$3
+     RETURNING s.course_id,s.staff_user_id`,
+    [req.params.courseId, req.user.tenant_id, staffUserId],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Course staff assignment not found." });
+  await audit(req, "learning.course.staff.remove", "learning_course", req.params.courseId, { staffUserId });
+  broadcast({ type: "learning-course-updated", tenantId: req.user.tenant_id });
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.json({ removed: true });
+});
+
+async function validateAcademyReviewer(tenantId, reviewerId, authorId) {
+  const id = Number(reviewerId);
+  if (!Number.isInteger(id) || id < 1 || id === Number(authorId)) return false;
+  const result = await pool.query(
+    `SELECT 1 FROM users
+     WHERE id=$1 AND tenant_id=$2 AND role IN ('content','teacher','tutor','admin')
+       AND (role IN ('content','admin') OR educator_approval_status='approved')`,
+    [id, tenantId],
+  );
+  return result.rowCount > 0;
+}
+
+async function canManageAcademyCourse(req, courseId) {
+  const result = await pool.query(
+    `SELECT 1 FROM learning_courses c
+     WHERE c.id=$1 AND c.tenant_id=$2
+       AND ($3 IN ('admin','system') OR c.created_by=$4 OR EXISTS (
+         SELECT 1 FROM learning_course_staff s
+         WHERE s.course_id=c.id AND s.staff_user_id=$4
+       ))`,
+    [courseId, req.user.tenant_id, req.user.role, req.user.id],
+  );
+  return result.rowCount > 0;
+}
+
+app.get("/api/academy/operations/reviewers", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT id,name,role FROM users
+     WHERE tenant_id=$1 AND role IN ('content','teacher','tutor','admin')
+       AND (role IN ('content','admin') OR educator_approval_status='approved')
+     ORDER BY name`,
+    [req.user.tenant_id],
+  );
+  res.json({ reviewers: result.rows });
+});
+
+app.get("/api/academy/operations/courses", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT c.id,c.title,c.subject,c.grade
+     FROM learning_courses c
+     WHERE c.tenant_id=$1 AND c.status='published'
+       AND ($2 IN ('admin','system') OR c.created_by=$3 OR EXISTS (
+         SELECT 1 FROM learning_course_staff s
+         WHERE s.course_id=c.id AND s.staff_user_id=$3
+       ))
+     ORDER BY c.title`,
+    [req.user.tenant_id, req.user.role, req.user.id],
+  );
+  res.json({ courses: result.rows });
+});
+
+app.get("/api/academy/curriculum-objectives", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT o.id,o.board,o.grade,o.subject,o.topic,o.objective,o.status,o.created_by,
+            author.name AS author_name,o.assigned_reviewer,reviewer.name AS reviewer_name,
+            o.reviewer_note,o.created_at,o.updated_at
+     FROM learning_curriculum_objectives o
+     JOIN users author ON author.id=o.created_by
+     LEFT JOIN users reviewer ON reviewer.id=o.assigned_reviewer
+     WHERE o.tenant_id=$1
+     ORDER BY o.created_at DESC,o.id`,
+    [req.user.tenant_id],
+  );
+  res.json({ objectives: result.rows });
+});
+
+app.post("/api/academy/curriculum-objectives", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const board = learningText(req.body.board, 120);
+  const grade = learningText(req.body.grade, 60);
+  const subject = learningText(req.body.subject, 120);
+  const topic = learningText(req.body.topic, 180);
+  const objective = learningText(req.body.objective, 1000);
+  if (!board || !grade || !subject || !objective) {
+    return res.status(400).json({ error: "Board, grade, subject, and learning objective are required." });
+  }
+  const id = crypto.randomUUID();
+  const result = await pool.query(
+    `INSERT INTO learning_curriculum_objectives
+       (id,tenant_id,board,grade,subject,topic,objective,created_by)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+     RETURNING id,board,grade,subject,topic,objective,status,created_at`,
+    [id, req.user.tenant_id, board, grade, subject, topic, objective, req.user.id],
+  );
+  await audit(req, "academy.curriculum_objective.create", "learning_curriculum_objective", id);
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.status(201).json({ objective: result.rows[0] });
+});
+
+app.post("/api/academy/curriculum-objectives/:objectiveId/submit", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const reviewerId = Number(req.body.reviewerId);
+  if (!isLearningUuid(req.params.objectiveId)) return res.status(400).json({ error: "A valid objective is required." });
+  if (!await validateAcademyReviewer(req.user.tenant_id, reviewerId, req.user.id)) {
+    return res.status(400).json({ error: "Assign a different reviewer in this tenant." });
+  }
+  const result = await pool.query(
+    `UPDATE learning_curriculum_objectives SET status='in_review',assigned_reviewer=$1,reviewer_note='',
+       reviewed_by=NULL,reviewed_at=NULL,updated_at=NOW()
+     WHERE id=$2 AND tenant_id=$3 AND created_by=$4 AND status IN ('draft','rejected')
+     RETURNING id,status,assigned_reviewer`,
+    [reviewerId, req.params.objectiveId, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(409).json({ error: "Only your draft or returned objective can be submitted." });
+  await audit(req, "academy.curriculum_objective.submit", "learning_curriculum_objective", req.params.objectiveId, { reviewerId });
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.json({ objective: result.rows[0] });
+});
+
+app.post("/api/academy/curriculum-objectives/:objectiveId/review", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const decision = String(req.body.decision || "");
+  const reviewerNote = learningText(req.body.reviewerNote, 2000);
+  if (!isLearningUuid(req.params.objectiveId) || !["approved", "rejected"].includes(decision) || !reviewerNote) {
+    return res.status(400).json({ error: "Choose approve or return and provide a review note." });
+  }
+  const result = await pool.query(
+    `UPDATE learning_curriculum_objectives SET status=$1,reviewer_note=$2,reviewed_by=$3,
+       reviewed_at=NOW(),updated_at=NOW()
+     WHERE id=$4 AND tenant_id=$5 AND status='in_review'
+       AND assigned_reviewer=$3 AND created_by<>$3
+     RETURNING id,status,created_by`,
+    [decision, reviewerNote, req.user.id, req.params.objectiveId, req.user.tenant_id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Objective is not assigned to you for review." });
+  await audit(req, `academy.curriculum_objective.${decision}`, "learning_curriculum_objective", req.params.objectiveId);
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.json({ objective: result.rows[0] });
+});
+
+app.get("/api/academy/questions", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT q.id,q.prompt,q.choices,q.answer_index,q.explanation,q.source_reference,q.difficulty,
+            q.status,q.objective_id,o.board,o.grade,o.subject,o.topic,o.objective,
+            q.created_by,author.name AS author_name,q.assigned_reviewer,reviewer.name AS reviewer_name,
+            q.reviewer_note,q.created_at,q.updated_at
+     FROM learning_question_bank q
+     JOIN learning_curriculum_objectives o ON o.id=q.objective_id AND o.tenant_id=q.tenant_id
+     JOIN users author ON author.id=q.created_by
+     LEFT JOIN users reviewer ON reviewer.id=q.assigned_reviewer
+     WHERE q.tenant_id=$1
+     ORDER BY q.created_at DESC,q.id`,
+    [req.user.tenant_id],
+  );
+  res.json({ questions: result.rows });
+});
+
+app.post("/api/academy/questions", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const objectiveId = String(req.body.objectiveId || "");
+  const prompt = learningText(req.body.prompt, 1000);
+  const choices = req.body.choices;
+  const answerIndex = Number(req.body.answerIndex);
+  const explanation = learningText(req.body.explanation, 2000);
+  const sourceReference = learningText(req.body.sourceReference, 500);
+  const difficulty = String(req.body.difficulty || "standard");
+  if (!isLearningUuid(objectiveId) || !prompt || !Array.isArray(choices) || choices.length < 2 || choices.length > 8
+      || choices.some((choice) => typeof choice !== "string" || !choice.trim() || choice.length > 500)
+      || !Number.isInteger(answerIndex) || answerIndex < 0 || answerIndex >= choices.length
+      || !["introductory", "standard", "advanced"].includes(difficulty)) {
+    return res.status(400).json({ error: "Provide an approved objective, a prompt, 2–8 choices, a valid answer, and a supported difficulty." });
+  }
+  const id = crypto.randomUUID();
+  const result = await pool.query(
+    `INSERT INTO learning_question_bank
+       (id,tenant_id,objective_id,prompt,choices,answer_index,explanation,source_reference,difficulty,created_by)
+     SELECT $1,$2,o.id,$4,$5::jsonb,$6,$7,$8,$9,$10
+     FROM learning_curriculum_objectives o
+     WHERE o.id=$3 AND o.tenant_id=$2 AND o.status='approved'
+     RETURNING id,prompt,choices,answer_index,explanation,source_reference,difficulty,status,objective_id`,
+    [id, req.user.tenant_id, objectiveId, prompt, JSON.stringify(choices.map((choice) => choice.trim())),
+      answerIndex, explanation, sourceReference, difficulty, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "An approved same-tenant curriculum objective is required." });
+  await audit(req, "academy.question.create", "learning_question_bank", id, { objectiveId });
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.status(201).json({ question: result.rows[0] });
+});
+
+app.post("/api/academy/questions/:questionId/submit", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const reviewerId = Number(req.body.reviewerId);
+  if (!isLearningUuid(req.params.questionId)) return res.status(400).json({ error: "A valid question is required." });
+  if (!await validateAcademyReviewer(req.user.tenant_id, reviewerId, req.user.id)) {
+    return res.status(400).json({ error: "Assign a different reviewer in this tenant." });
+  }
+  const result = await pool.query(
+    `UPDATE learning_question_bank SET status='in_review',assigned_reviewer=$1,reviewer_note='',
+       reviewed_by=NULL,reviewed_at=NULL,updated_at=NOW()
+     WHERE id=$2 AND tenant_id=$3 AND created_by=$4 AND status IN ('draft','rejected')
+     RETURNING id,status,assigned_reviewer`,
+    [reviewerId, req.params.questionId, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(409).json({ error: "Only your draft or returned question can be submitted." });
+  await audit(req, "academy.question.submit", "learning_question_bank", req.params.questionId, { reviewerId });
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.json({ question: result.rows[0] });
+});
+
+app.post("/api/academy/questions/:questionId/review", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const decision = String(req.body.decision || "");
+  const reviewerNote = learningText(req.body.reviewerNote, 2000);
+  if (!isLearningUuid(req.params.questionId) || !["approved", "rejected"].includes(decision) || !reviewerNote) {
+    return res.status(400).json({ error: "Choose approve or return and provide a review note." });
+  }
+  const result = await pool.query(
+    `UPDATE learning_question_bank SET status=$1,reviewer_note=$2,reviewed_by=$3,
+       reviewed_at=NOW(),updated_at=NOW()
+     WHERE id=$4 AND tenant_id=$5 AND status='in_review'
+       AND assigned_reviewer=$3 AND created_by<>$3
+     RETURNING id,status`,
+    [decision, reviewerNote, req.user.id, req.params.questionId, req.user.tenant_id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Question is not assigned to you for review." });
+  await audit(req, `academy.question.${decision}`, "learning_question_bank", req.params.questionId);
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.json({ question: result.rows[0] });
+});
+
+app.get("/api/academy/assessment-blueprints", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT b.id,b.course_id,c.title AS course_title,c.subject,c.grade,b.title,b.kind,b.version,
+            b.question_ids,b.status,b.assigned_reviewer,reviewer.name AS reviewer_name,
+            b.created_by,author.name AS author_name,b.reviewer_note,b.release_note,b.assessment_id,
+            b.created_at,b.updated_at
+     FROM learning_assessment_blueprints b
+     JOIN learning_courses c ON c.id=b.course_id AND c.tenant_id=b.tenant_id
+     JOIN users author ON author.id=b.created_by
+     LEFT JOIN users reviewer ON reviewer.id=b.assigned_reviewer
+     WHERE b.tenant_id=$1
+       AND ($2 IN ('admin','system') OR c.created_by=$3 OR EXISTS (
+         SELECT 1 FROM learning_course_staff s WHERE s.course_id=c.id AND s.staff_user_id=$3
+       ))
+     ORDER BY b.created_at DESC,b.id`,
+    [req.user.tenant_id, req.user.role, req.user.id],
+  );
+  res.json({ blueprints: result.rows });
+});
+
+app.post("/api/academy/assessment-blueprints", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const courseId = String(req.body.courseId || "");
+  const title = learningText(req.body.title, 180);
+  const kind = String(req.body.kind || "");
+  const version = Number(req.body.version || 1);
+  const questionIds = req.body.questionIds;
+  const reviewerId = Number(req.body.reviewerId);
+  if (!isLearningUuid(courseId) || !title || !["practice", "assessment"].includes(kind)
+      || !Number.isInteger(version) || version < 1 || version > 1000
+      || !Array.isArray(questionIds) || questionIds.length < 1 || questionIds.length > 50
+      || questionIds.some((id) => !isLearningUuid(id)) || new Set(questionIds).size !== questionIds.length) {
+    return res.status(400).json({ error: "Provide a course, title, type, and 1–50 unique approved question IDs." });
+  }
+  if (!await canManageAcademyCourse(req, courseId)) return res.status(404).json({ error: "Course not found in your teaching scope." });
+  if (!await validateAcademyReviewer(req.user.tenant_id, reviewerId, req.user.id)) {
+    return res.status(400).json({ error: "Assign a different same-tenant reviewer." });
+  }
+  const available = await pool.query(
+    `SELECT COUNT(*)::int AS count FROM learning_question_bank
+     WHERE tenant_id=$1 AND id=ANY($2::uuid[]) AND status='approved'`,
+    [req.user.tenant_id, questionIds],
+  );
+  if (available.rows[0].count !== questionIds.length) {
+    return res.status(400).json({ error: "Every blueprint question must be approved and belong to this tenant." });
+  }
+  const result = await pool.query(
+    `INSERT INTO learning_assessment_blueprints
+       (id,tenant_id,course_id,title,kind,question_ids,version,assigned_reviewer,created_by)
+     VALUES ($1,$2,$3,$4,$5,$6::uuid[],$7,$8,$9)
+     RETURNING id,course_id,title,kind,version,question_ids,status,assigned_reviewer,created_at`,
+    [crypto.randomUUID(), req.user.tenant_id, courseId, title, kind, questionIds, version, reviewerId, req.user.id],
+  );
+  await audit(req, "academy.assessment_blueprint.create", "learning_assessment_blueprint", result.rows[0].id);
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.status(201).json({ blueprint: result.rows[0] });
+});
+
+app.post("/api/academy/assessment-blueprints/:blueprintId/submit", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  if (!isLearningUuid(req.params.blueprintId)) return res.status(400).json({ error: "A valid blueprint is required." });
+  const result = await pool.query(
+    `UPDATE learning_assessment_blueprints b SET status='in_review',reviewer_note='',
+       reviewed_by=NULL,reviewed_at=NULL,updated_at=NOW()
+     WHERE b.id=$1 AND b.tenant_id=$2 AND b.created_by=$3 AND b.status IN ('draft','rejected')
+       AND b.assigned_reviewer IS NOT NULL AND b.assigned_reviewer<>b.created_by
+       AND ($4 IN ('admin','system') OR EXISTS (
+         SELECT 1 FROM learning_course_staff s WHERE s.course_id=b.course_id AND s.staff_user_id=$3
+       ) OR EXISTS (SELECT 1 FROM learning_courses c WHERE c.id=b.course_id AND c.created_by=$3))
+       AND cardinality(b.question_ids)=(
+         SELECT COUNT(*) FROM learning_question_bank q
+         WHERE q.id=ANY(b.question_ids) AND q.tenant_id=b.tenant_id AND q.status='approved'
+       )
+     RETURNING b.id,b.status,b.assigned_reviewer`,
+    [req.params.blueprintId, req.user.tenant_id, req.user.id, req.user.role],
+  );
+  if (!result.rowCount) return res.status(409).json({ error: "Blueprint must be yours, assigned to another reviewer, and contain only approved questions." });
+  await audit(req, "academy.assessment_blueprint.submit", "learning_assessment_blueprint", req.params.blueprintId);
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.json({ blueprint: result.rows[0] });
+});
+
+app.post("/api/academy/assessment-blueprints/:blueprintId/review", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  const decision = String(req.body.decision || "");
+  const reviewerNote = learningText(req.body.reviewerNote, 2000);
+  if (!isLearningUuid(req.params.blueprintId) || !["approved", "rejected"].includes(decision) || !reviewerNote) {
+    return res.status(400).json({ error: "Choose approve or return and provide a review note." });
+  }
+  const result = await pool.query(
+    `UPDATE learning_assessment_blueprints SET status=$1,reviewer_note=$2,reviewed_by=$3,
+       reviewed_at=NOW(),updated_at=NOW()
+     WHERE id=$4 AND tenant_id=$5 AND status='in_review'
+       AND assigned_reviewer=$3 AND created_by<>$3
+     RETURNING id,status`,
+    [decision, reviewerNote, req.user.id, req.params.blueprintId, req.user.tenant_id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Blueprint is not assigned to you for review." });
+  await audit(req, `academy.assessment_blueprint.${decision}`, "learning_assessment_blueprint", req.params.blueprintId);
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.json({ blueprint: result.rows[0] });
+});
+
+app.post("/api/academy/assessment-blueprints/:blueprintId/publish", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
+  if (!isLearningUuid(req.params.blueprintId)) return res.status(400).json({ error: "A valid blueprint is required." });
+  const releaseNote = learningText(req.body.releaseNote, 1000);
+  if (!releaseNote) return res.status(400).json({ error: "Provide a release note before publishing." });
+  const client = await pool.connect();
+  let published;
+  try {
+    await client.query("BEGIN");
+    const blueprint = await client.query(
+      `SELECT b.*,c.status AS course_status,c.title AS course_title
+       FROM learning_assessment_blueprints b
+       JOIN learning_courses c ON c.id=b.course_id AND c.tenant_id=b.tenant_id
+       WHERE b.id=$1 AND b.tenant_id=$2
+         AND ($3 IN ('admin','system') OR c.created_by=$4 OR EXISTS (
+           SELECT 1 FROM learning_course_staff s WHERE s.course_id=c.id AND s.staff_user_id=$4
+         ))
+       FOR UPDATE OF b`,
+      [req.params.blueprintId, req.user.tenant_id, req.user.role, req.user.id],
+    );
+    if (!blueprint.rowCount || blueprint.rows[0].status !== "approved"
+        || blueprint.rows[0].course_status !== "published" || blueprint.rows[0].assessment_id) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Only an approved, unpublished blueprint for a published course can be released." });
+    }
+    const bank = await client.query(
+      `SELECT q.id,q.prompt,q.choices,q.answer_index,q.explanation,o.objective
+       FROM learning_question_bank q
+       JOIN learning_curriculum_objectives o ON o.id=q.objective_id AND o.tenant_id=q.tenant_id
+       WHERE q.tenant_id=$1 AND q.id=ANY($2::uuid[]) AND q.status='approved' AND o.status='approved'
+       ORDER BY array_position($2::uuid[],q.id)`,
+      [req.user.tenant_id, blueprint.rows[0].question_ids],
+    );
+    if (bank.rowCount !== blueprint.rows[0].question_ids.length) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Blueprint contains a question or objective that is no longer approved." });
+    }
+    const assessmentId = crypto.randomUUID();
+    const questions = bank.rows.map((question) => ({
+      id: question.id,
+      prompt: question.prompt,
+      choices: question.choices,
+      answerIndex: question.answer_index,
+      explanation: question.explanation,
+      objective: question.objective,
+    }));
+    await client.query(
+      `INSERT INTO learning_assessments
+         (id,course_id,tenant_id,title,kind,questions,status,created_by,published_at)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,'published',$7,NOW())`,
+      [assessmentId, blueprint.rows[0].course_id, req.user.tenant_id, blueprint.rows[0].title,
+        blueprint.rows[0].kind, JSON.stringify(questions), req.user.id],
+    );
+    const updated = await client.query(
+      `UPDATE learning_assessment_blueprints SET status='published',assessment_id=$1,
+         release_note=$2,updated_at=NOW()
+       WHERE id=$3
+       RETURNING id,course_id,title,kind,status,assessment_id,release_note`,
+      [assessmentId, releaseNote, req.params.blueprintId],
+    );
+    const notifications = await client.query(
+      `INSERT INTO notifications(user_id,title,body)
+       SELECT e.learner_id,'New learning assessment', $2
+       FROM learning_enrollments e
+       WHERE e.tenant_id=$1 AND e.course_id=$3 AND e.status='active'
+       RETURNING id,user_id,title,body,read_at,created_at`,
+      [req.user.tenant_id, `${blueprint.rows[0].title} is now available in ${blueprint.rows[0].course_title}.`,
+        blueprint.rows[0].course_id],
+    );
+    await client.query("COMMIT");
+    published = { blueprint: updated.rows[0], notifications: notifications.rows };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "academy.assessment_blueprint.publish", "learning_assessment_blueprint", req.params.blueprintId, {
+    assessmentId: published.blueprint.assessment_id,
+  });
+  for (const notification of published.notifications) {
+    broadcast({ type: "notification", userId: notification.user_id, notification });
+  }
+  broadcast({ type: "learning-course-updated", tenantId: req.user.tenant_id });
+  broadcast({ type: "academy-operations-updated", tenantId: req.user.tenant_id });
+  res.json({ blueprint: published.blueprint });
 });
 
 app.get("/api/learning/courses/:courseId/assessments", authenticate, async (req, res) => {
@@ -4579,6 +7342,189 @@ app.get("/api/learning/courses/:courseId/assessments", authenticate, async (req,
     [courseId, req.user.tenant_id],
   );
   res.json({ assessments: result.rows });
+});
+
+app.get("/api/learning/readiness", authenticate, requireRole("student"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT a.id AS assessment_id,a.title AS assessment_title,a.kind,
+            jsonb_array_length(a.questions)::int AS question_count,
+            COALESCE((
+              SELECT json_agg(DISTINCT question.value->>'objective')
+              FROM jsonb_array_elements(a.questions) AS question(value)
+              WHERE NULLIF(question.value->>'objective','') IS NOT NULL
+            ),'[]'::json) AS objectives,
+            c.id AS course_id,c.title AS course_title,c.subject,c.grade,
+            l.title AS lesson_title,
+            (SELECT COUNT(*)::int
+             FROM learning_assessment_attempts attempts
+             WHERE attempts.assessment_id=a.id AND attempts.learner_id=$1) AS attempt_count,
+            latest.status AS latest_status,latest.auto_score AS latest_auto_score,
+            latest.final_score AS latest_final_score,latest.submitted_at AS latest_submitted_at
+     FROM learning_assessments a
+     JOIN learning_courses c ON c.id=a.course_id AND c.tenant_id=a.tenant_id
+     JOIN learning_enrollments e
+       ON e.course_id=c.id AND e.learner_id=$1 AND e.tenant_id=$2 AND e.status='active'
+     LEFT JOIN learning_lessons l ON l.id=a.lesson_id
+     LEFT JOIN LATERAL (
+       SELECT status,auto_score,final_score,submitted_at
+       FROM learning_assessment_attempts
+       WHERE assessment_id=a.id AND learner_id=$1
+       ORDER BY submitted_at DESC
+       LIMIT 1
+     ) latest ON TRUE
+     WHERE a.tenant_id=$2 AND a.status='published' AND a.kind='assessment'
+     ORDER BY c.title,a.title`,
+    [req.user.id, req.user.tenant_id],
+  );
+  res.json({
+    assessments: result.rows.map((row) => ({
+      id: row.assessment_id,
+      title: row.assessment_title,
+      kind: row.kind,
+      questionCount: row.question_count,
+      objectives: row.objectives,
+      course: {
+        id: row.course_id,
+        title: row.course_title,
+        subject: row.subject,
+        grade: row.grade,
+      },
+      lessonTitle: row.lesson_title,
+      attemptCount: row.attempt_count,
+      latestAttempt: row.latest_status ? {
+        status: row.latest_status,
+        autoScore: row.latest_auto_score,
+        finalScore: row.latest_final_score,
+        submittedAt: row.latest_submitted_at,
+      } : null,
+    })),
+    rules: {
+      scheduledWindow: false,
+      timer: false,
+      attemptLimit: null,
+      teacherReviewRequired: true,
+    },
+  });
+});
+
+app.get("/api/learning/study-plan", authenticate, requireRole("student"), async (req, res) => {
+  const [items, courses] = await Promise.all([
+    pool.query(
+      `SELECT p.id,p.title,p.planned_for::text,p.planned_minutes,p.status,
+              p.course_id,p.lesson_id,c.title AS course_title,l.title AS lesson_title,
+              p.created_at,p.updated_at
+       FROM learning_study_plan_items p
+       LEFT JOIN learning_courses c ON c.id=p.course_id
+       LEFT JOIN learning_lessons l ON l.id=p.lesson_id
+       WHERE p.tenant_id=$1 AND p.learner_id=$2
+       ORDER BY p.planned_for,p.created_at,p.id`,
+      [req.user.tenant_id, req.user.id],
+    ),
+    pool.query(
+      `SELECT c.id,c.title,c.subject,c.grade,
+              COALESCE(json_agg(json_build_object('id',l.id,'title',l.title,'sequence',l.sequence_number)
+                ORDER BY l.sequence_number) FILTER (WHERE l.id IS NOT NULL),'[]'::json) AS lessons
+       FROM learning_enrollments e
+       JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
+       LEFT JOIN learning_lessons l ON l.course_id=c.id AND l.tenant_id=c.tenant_id AND l.status='published'
+       WHERE e.tenant_id=$1 AND e.learner_id=$2 AND e.status='active' AND c.status='published'
+       GROUP BY c.id
+       ORDER BY c.title`,
+      [req.user.tenant_id, req.user.id],
+    ),
+  ]);
+  res.json({ items: items.rows, courses: courses.rows });
+});
+
+app.post("/api/learning/study-plan", authenticate, requireRole("student"), async (req, res) => {
+  const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
+  const plannedFor = req.body.plannedFor === undefined
+    ? new Date().toISOString().slice(0, 10)
+    : String(req.body.plannedFor || "");
+  const plannedMinutes = Number(req.body.plannedMinutes);
+  let courseId = req.body.courseId ? String(req.body.courseId) : null;
+  const lessonId = req.body.lessonId ? String(req.body.lessonId) : null;
+  if (!title || title.length > 180 || !isPlannerDate(plannedFor) || !Number.isInteger(plannedMinutes)
+    || plannedMinutes < 5 || plannedMinutes > 240
+    || (courseId && !isLearningUuid(courseId)) || (lessonId && !isLearningUuid(lessonId))) {
+    return res.status(400).json({ error: "Provide a title, valid date, 5–240 minutes, and a valid enrolled course/lesson if selected." });
+  }
+  if (lessonId && !courseId) {
+    const lessonCourse = await pool.query(
+      `SELECT l.course_id
+       FROM learning_lessons l
+       JOIN learning_enrollments e ON e.course_id=l.course_id AND e.tenant_id=l.tenant_id
+       WHERE l.id=$1 AND l.tenant_id=$2 AND l.status='published'
+         AND e.learner_id=$3 AND e.status='active'`,
+      [lessonId, req.user.tenant_id, req.user.id],
+    );
+    if (!lessonCourse.rowCount) return res.status(404).json({ error: "Published lesson not found in an enrolled course." });
+    courseId = lessonCourse.rows[0].course_id;
+  }
+  if (courseId) {
+    const enrolledCourse = await pool.query(
+      `SELECT c.id
+       FROM learning_courses c
+       JOIN learning_enrollments e ON e.course_id=c.id AND e.tenant_id=c.tenant_id
+       WHERE c.id=$1 AND c.tenant_id=$2 AND c.status='published'
+         AND e.learner_id=$3 AND e.status='active'`,
+      [courseId, req.user.tenant_id, req.user.id],
+    );
+    if (!enrolledCourse.rowCount) return res.status(404).json({ error: "Enrolled published course not found." });
+  }
+  if (lessonId) {
+    const lesson = await pool.query(
+      `SELECT id FROM learning_lessons
+       WHERE id=$1 AND course_id=$2 AND tenant_id=$3 AND status='published'`,
+      [lessonId, courseId, req.user.tenant_id],
+    );
+    if (!lesson.rowCount) return res.status(404).json({ error: "Published lesson not found in the selected course." });
+  }
+  const result = await pool.query(
+    `INSERT INTO learning_study_plan_items
+       (id,tenant_id,learner_id,course_id,lesson_id,title,planned_for,planned_minutes)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+     RETURNING id,title,planned_for::text,planned_minutes,status,course_id,lesson_id,created_at,updated_at`,
+    [crypto.randomUUID(), req.user.tenant_id, req.user.id, courseId, lessonId, title, plannedFor, plannedMinutes],
+  );
+  await audit(req, "learning.study_plan.create", "learning_study_plan_item", result.rows[0].id, {
+    courseId,
+    lessonId,
+  });
+  broadcast({ type: "learning-study-plan-updated", userId: req.user.id });
+  res.status(201).json({ item: result.rows[0] });
+});
+
+app.patch("/api/learning/study-plan/:itemId", authenticate, requireRole("student"), async (req, res) => {
+  const status = String(req.body.status || "");
+  if (!isLearningUuid(req.params.itemId) || !["planned", "completed"].includes(status)) {
+    return res.status(400).json({ error: "Provide a valid plan item and status." });
+  }
+  const result = await pool.query(
+    `UPDATE learning_study_plan_items
+     SET status=$1,updated_at=NOW()
+     WHERE id=$2 AND tenant_id=$3 AND learner_id=$4
+     RETURNING id,status,updated_at`,
+    [status, req.params.itemId, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Study plan item not found." });
+  await audit(req, "learning.study_plan.update", "learning_study_plan_item", req.params.itemId, { status });
+  broadcast({ type: "learning-study-plan-updated", userId: req.user.id });
+  res.json({ item: result.rows[0] });
+});
+
+app.delete("/api/learning/study-plan/:itemId", authenticate, requireRole("student"), async (req, res) => {
+  if (!isLearningUuid(req.params.itemId)) return res.status(400).json({ error: "A valid plan item is required." });
+  const result = await pool.query(
+    `DELETE FROM learning_study_plan_items
+     WHERE id=$1 AND tenant_id=$2 AND learner_id=$3
+     RETURNING id`,
+    [req.params.itemId, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Study plan item not found." });
+  await audit(req, "learning.study_plan.delete", "learning_study_plan_item", req.params.itemId);
+  broadcast({ type: "learning-study-plan-updated", userId: req.user.id });
+  res.json({ deleted: true });
 });
 
 app.get("/api/learning/assessments/:assessmentId", authenticate, async (req, res) => {
@@ -4654,8 +7600,10 @@ app.post("/api/learning/assessments/:assessmentId/attempts", authenticate, requi
     autoScore,
     rewardRecorded,
   });
-  broadcast({ type: "learning-attempt-updated", userId: req.user.id });
+  broadcast({ type: "learning-attempt-updated", userId: req.user.id, tenantId: req.user.tenant_id });
+  broadcast({ type: "learning-tenant-attempt-updated", tenantId: req.user.tenant_id });
   broadcast({ type: "learning-review-queue-updated", tenantId: req.user.tenant_id });
+  if (rewardRecorded) broadcastStudentRewardChange(req.user);
   res.status(201).json({
     attempt: attempt.rows[0],
     assessment: { id: assessment.id, title: assessment.title, kind: assessment.kind },
@@ -4703,6 +7651,67 @@ app.get("/api/learning/reviews", authenticate, requireRole("teacher", "tutor", "
         selectedIndex: row.answers[question.id],
       })),
     })),
+  });
+});
+
+app.get("/api/learning/assessment-intelligence", authenticate, requireRole("student", "parent", "teacher", "tutor", "content", "admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT a.id AS attempt_id,a.status,a.auto_score,a.final_score,a.review_feedback,
+            a.submitted_at,a.reviewed_at,
+            assessment.id AS assessment_id,assessment.title AS assessment_title,assessment.kind,
+            course.id AS course_id,course.title AS course_title,course.subject,course.grade,
+            learner.id AS learner_id,learner.name AS learner_name,
+            reviewer.name AS reviewer_name
+     FROM learning_assessment_attempts a
+     JOIN learning_assessments assessment ON assessment.id=a.assessment_id AND assessment.tenant_id=a.tenant_id
+     JOIN learning_courses course ON course.id=assessment.course_id AND course.tenant_id=a.tenant_id
+     JOIN users learner ON learner.id=a.learner_id AND learner.tenant_id=a.tenant_id
+     LEFT JOIN users reviewer ON reviewer.id=a.reviewed_by
+     WHERE a.tenant_id=$1 AND (
+       ($2='student' AND a.learner_id=$3 AND learner.account_approval_status='approved')
+       OR ($2='parent' AND learner.account_approval_status='approved' AND EXISTS (
+         SELECT 1 FROM family_links f WHERE f.tenant_id=a.tenant_id AND f.guardian_id=$3
+           AND f.learner_id=a.learner_id AND f.revoked_at IS NULL
+       ))
+       OR ($2 IN ('teacher','tutor','content')
+         AND EXISTS (
+           SELECT 1 FROM learning_course_staff staff
+           WHERE staff.course_id=course.id AND staff.staff_user_id=$3
+         )
+         AND EXISTS (
+           SELECT 1 FROM users staff_user
+           WHERE staff_user.id=$3 AND staff_user.tenant_id=a.tenant_id
+             AND ((staff_user.role IN ('teacher','tutor') AND staff_user.educator_approval_status='approved')
+               OR staff_user.role='content')
+         ))
+       OR $2 IN ('admin','system')
+     )
+     ORDER BY a.submitted_at DESC
+     LIMIT 200`,
+    [req.user.tenant_id, req.user.role, req.user.id],
+  );
+  const attempts = result.rows.map((row) => ({
+    attemptId: row.attempt_id,
+    status: row.status,
+    provisionalScore: Number(row.auto_score),
+    finalScore: row.final_score === null ? null : Number(row.final_score),
+    feedback: row.review_feedback,
+    submittedAt: row.submitted_at,
+    reviewedAt: row.reviewed_at,
+    assessment: { id: row.assessment_id, title: row.assessment_title, kind: row.kind },
+    course: { id: row.course_id, title: row.course_title, subject: row.subject, grade: row.grade },
+    learner: { id: row.learner_id, name: row.learner_name },
+    reviewer: row.reviewer_name,
+  }));
+  res.json({
+    attempts,
+    counts: {
+      total: attempts.length,
+      pending: attempts.filter((item) => item.status === "pending_review").length,
+      needsRevision: attempts.filter((item) => item.status === "needs_revision").length,
+      reviewed: attempts.filter((item) => item.status === "teacher_reviewed").length,
+    },
+    notice: "Metrics are calculated from recorded course-assessment attempts. Automatically scored results remain provisional until an assigned educator reviews them.",
   });
 });
 
@@ -4810,7 +7819,7 @@ app.post("/api/learning/attempts/:attemptId/review", authenticate, requireRole("
     finalScore: reviewedAttempt.rows[0].final_score,
   });
   const learner = await pool.query("SELECT learner_id FROM learning_assessment_attempts WHERE id=$1", [attemptId]);
-  broadcast({ type: "learning-attempt-updated", userId: learner.rows[0].learner_id });
+  broadcast({ type: "learning-attempt-updated", userId: learner.rows[0].learner_id, tenantId: req.user.tenant_id });
   broadcast({ type: "learning-review-queue-updated", tenantId: req.user.tenant_id });
   res.json({ attempt: reviewedAttempt.rows[0] });
 });
@@ -4919,6 +7928,320 @@ app.get("/api/learning/report", authenticate, async (req, res) => {
   });
 });
 
+app.get("/api/learning/result-review", authenticate, requireRole("student", "parent"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT a.id AS attempt_id,a.learner_id,a.auto_score,a.final_score,a.status AS attempt_status,
+            a.submitted_at,s.title AS assessment_title,s.kind,c.id AS course_id,
+            c.title AS course_title,c.subject,u.name AS learner_name,
+            COALESCE((
+              SELECT json_agg(json_build_object('id',staff.id,'name',staff.name) ORDER BY staff.name)
+              FROM learning_course_staff assigned
+              JOIN users staff ON staff.id=assigned.staff_user_id
+              WHERE assigned.course_id=c.id AND staff.tenant_id=c.tenant_id
+                AND staff.role IN ('teacher','tutor')
+            ),'[]'::json) AS reviewers,
+            latest.id AS request_id,latest.status AS request_status,
+            latest.reason AS request_reason,latest.details AS request_details,
+            latest.reviewer_response,latest.reviewed_score,
+            reviewer.name AS assigned_reviewer_name
+     FROM learning_assessment_attempts a
+     JOIN learning_assessments s ON s.id=a.assessment_id
+     JOIN learning_courses c ON c.id=s.course_id AND c.tenant_id=a.tenant_id
+     JOIN users u ON u.id=a.learner_id
+     LEFT JOIN LATERAL (
+       SELECT id,status,reason,details,reviewer_response,reviewed_score,assigned_to
+       FROM learning_result_review_requests
+       WHERE attempt_id=a.id
+       ORDER BY created_at DESC
+       LIMIT 1
+     ) latest ON TRUE
+     LEFT JOIN users reviewer ON reviewer.id=latest.assigned_to
+     WHERE a.tenant_id=$1 AND s.kind<>'diagnostic'
+       AND (($2='student' AND a.learner_id=$3)
+         OR ($2='parent' AND EXISTS (
+           SELECT 1 FROM family_links f
+           JOIN users linked_learner ON linked_learner.id=f.learner_id
+           WHERE f.tenant_id=a.tenant_id AND f.learner_id=a.learner_id
+             AND f.guardian_id=$3 AND f.revoked_at IS NULL
+             AND linked_learner.account_approval_status='approved'
+         )))
+     ORDER BY a.submitted_at DESC
+     LIMIT 100`,
+    [req.user.tenant_id, req.user.role, req.user.id],
+  );
+  res.json({
+    attempts: result.rows.map((row) => ({
+      id: row.attempt_id,
+      learnerId: row.learner_id,
+      learnerName: row.learner_name,
+      autoScore: row.auto_score,
+      finalScore: row.final_score,
+      status: row.attempt_status,
+      submittedAt: row.submitted_at,
+      assessment: { title: row.assessment_title, kind: row.kind },
+      course: { id: row.course_id, title: row.course_title, subject: row.subject },
+      reviewers: row.reviewers,
+      latestRequest: row.request_id ? {
+        id: row.request_id,
+        status: row.request_status,
+        reason: row.request_reason,
+        details: row.request_details,
+        response: row.reviewer_response,
+        reviewedScore: row.reviewed_score,
+        reviewerName: row.assigned_reviewer_name,
+      } : null,
+    })),
+  });
+});
+
+app.post("/api/learning/attempts/:attemptId/review-requests", authenticate, requireRole("student", "parent"), async (req, res) => {
+  const { attemptId } = req.params;
+  const reviewerId = Number(req.body.reviewerId);
+  const reason = typeof req.body.reason === "string" ? req.body.reason : "";
+  const details = typeof req.body.details === "string" ? req.body.details.trim() : "";
+  if (!isLearningUuid(attemptId) || !Number.isInteger(reviewerId) || reviewerId < 1
+    || !["score_or_answer", "question_unclear", "feedback_explanation", "other"].includes(reason)
+    || !details || details.length > 1000) {
+    return res.status(400).json({ error: "Choose an assigned reviewer and reason, and provide details under 1,000 characters." });
+  }
+
+  const client = await pool.connect();
+  let request;
+  try {
+    await client.query("BEGIN");
+    const attemptResult = await client.query(
+      `SELECT a.id,a.learner_id,a.status,s.kind,s.course_id,c.title AS course_title,s.title AS assessment_title
+       FROM learning_assessment_attempts a
+       JOIN learning_assessments s ON s.id=a.assessment_id
+       JOIN learning_courses c ON c.id=s.course_id AND c.tenant_id=a.tenant_id
+       WHERE a.id=$1 AND a.tenant_id=$2
+       FOR UPDATE OF a`,
+      [attemptId, req.user.tenant_id],
+    );
+    if (!attemptResult.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Assessment result not found." });
+    }
+    const attempt = attemptResult.rows[0];
+    if (req.user.role === "student" && Number(attempt.learner_id) !== Number(req.user.id)) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Assessment result not found." });
+    }
+    if (req.user.role === "parent") {
+      const link = await client.query(
+        `SELECT 1 FROM family_links f
+         JOIN users linked_learner ON linked_learner.id=f.learner_id
+         WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.learner_id=$3
+           AND f.revoked_at IS NULL AND linked_learner.account_approval_status='approved'`,
+        [req.user.tenant_id, req.user.id, attempt.learner_id],
+      );
+      if (!link.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ error: "Assessment result not found." });
+      }
+    }
+    if (attempt.kind === "diagnostic" || attempt.status !== "teacher_reviewed") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Only teacher-reviewed, non-diagnostic results can receive a recheck request. Provisional results are already in the educator review queue." });
+    }
+    const reviewerResult = await client.query(
+      `SELECT u.id,u.name
+       FROM learning_course_staff assigned
+       JOIN users u ON u.id=assigned.staff_user_id
+       WHERE assigned.course_id=$1 AND u.id=$2 AND u.tenant_id=$3
+         AND u.role IN ('teacher','tutor')`,
+      [attempt.course_id, reviewerId, req.user.tenant_id],
+    );
+    if (!reviewerResult.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "The selected educator is not assigned to this course." });
+    }
+    const requestId = crypto.randomUUID();
+    const inserted = await client.query(
+      `INSERT INTO learning_result_review_requests
+         (id,tenant_id,attempt_id,learner_id,requested_by,assigned_to,reason,details)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+       RETURNING id,status,created_at`,
+      [
+        requestId, req.user.tenant_id, attemptId, attempt.learner_id, req.user.id,
+        reviewerId, reason, details,
+      ],
+    );
+    request = inserted.rows[0];
+    const notice = await client.query(
+      `INSERT INTO notifications(user_id,title,body)
+       VALUES ($1,'Assessment result recheck requested',$2)
+       RETURNING id,user_id,title,body,read_at,created_at`,
+      [
+        reviewerId,
+        `${req.user.name} requested a recheck for ${attempt.assessment_title} in ${attempt.course_title}.`,
+      ],
+    );
+    request.notification = notice.rows[0];
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    if (error.code === "23505") {
+      return res.status(409).json({ error: "A recheck request is already pending for this result." });
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "learning.result_review.request", "learning_result_review_request", request.id, {
+    attemptId,
+    assignedTo: reviewerId,
+  });
+  broadcast({ type: "notification", userId: reviewerId, notification: request.notification });
+  broadcast({ type: "learning-result-review-updated", tenantId: req.user.tenant_id });
+  res.status(201).json({ request: { id: request.id, status: request.status, createdAt: request.created_at } });
+});
+
+app.get("/api/learning/review-requests", authenticate, requireRole("teacher", "tutor", "admin"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT r.id,r.reason,r.details,r.status,r.created_at,
+            a.id AS attempt_id,a.auto_score,a.final_score,a.submitted_at,
+            s.title AS assessment_title,c.title AS course_title,c.subject,
+            u.id AS learner_id,u.name AS learner_name,requester.name AS requester_name
+     FROM learning_result_review_requests r
+     JOIN learning_assessment_attempts a ON a.id=r.attempt_id
+     JOIN learning_assessments s ON s.id=a.assessment_id
+     JOIN learning_courses c ON c.id=s.course_id
+     JOIN users u ON u.id=r.learner_id
+     JOIN users requester ON requester.id=r.requested_by
+     WHERE r.tenant_id=$1 AND r.status='pending'
+       AND ($2='admin' OR r.assigned_to=$3)
+     ORDER BY r.created_at`,
+    [req.user.tenant_id, req.user.role, req.user.id],
+  );
+  res.json({
+    requests: result.rows.map((row) => ({
+      id: row.id,
+      reason: row.reason,
+      details: row.details,
+      createdAt: row.created_at,
+      attemptId: row.attempt_id,
+      autoScore: row.auto_score,
+      finalScore: row.final_score,
+      submittedAt: row.submitted_at,
+      assessmentTitle: row.assessment_title,
+      courseTitle: row.course_title,
+      subject: row.subject,
+      learner: { id: row.learner_id, name: row.learner_name },
+      requesterName: row.requester_name,
+    })),
+  });
+});
+
+app.post("/api/learning/review-requests/:requestId/decision", authenticate, requireRole("teacher", "tutor", "admin"), async (req, res) => {
+  const { requestId } = req.params;
+  const decision = typeof req.body.decision === "string" ? req.body.decision : "";
+  const response = typeof req.body.response === "string" ? req.body.response.trim() : "";
+  const revisedScore = req.body.revisedScore === undefined || req.body.revisedScore === null || req.body.revisedScore === ""
+    ? null
+    : Number(req.body.revisedScore);
+  if (!isLearningUuid(requestId)
+    || !["no_change", "score_updated", "declined"].includes(decision)
+    || !response || response.length > 1000
+    || (decision === "score_updated" && (!Number.isInteger(revisedScore) || revisedScore < 0 || revisedScore > 100))) {
+    return res.status(400).json({ error: "Choose a decision, provide a response under 1,000 characters, and enter a valid revised score when changing the result." });
+  }
+
+  const client = await pool.connect();
+  let resolved;
+  const notifications = [];
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT r.id,r.attempt_id,r.learner_id,r.requested_by,r.assigned_to,r.status,
+              a.final_score,a.auto_score,a.answers,s.title AS assessment_title,s.questions,
+              s.kind,c.title AS course_title,c.subject
+       FROM learning_result_review_requests r
+       JOIN learning_assessment_attempts a ON a.id=r.attempt_id
+       JOIN learning_assessments s ON s.id=a.assessment_id
+       JOIN learning_courses c ON c.id=s.course_id
+       WHERE r.id=$1 AND r.tenant_id=$2
+       FOR UPDATE OF r,a`,
+      [requestId, req.user.tenant_id],
+    );
+    if (!found.rowCount || found.rows[0].status !== "pending"
+      || (req.user.role !== "admin" && Number(found.rows[0].assigned_to) !== Number(req.user.id))) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Pending result review request not found." });
+    }
+    const item = found.rows[0];
+    const finalScore = decision === "score_updated" ? revisedScore : null;
+    const updated = await client.query(
+      `UPDATE learning_result_review_requests
+       SET status=$1,reviewer_response=$2,reviewed_score=$3,reviewed_by=$4,
+           reviewed_at=NOW(),updated_at=NOW()
+       WHERE id=$5
+       RETURNING id,status,reviewed_score,reviewed_at`,
+      [decision, response, finalScore, req.user.id, requestId],
+    );
+    if (decision === "score_updated") {
+      await client.query(
+        `UPDATE learning_assessment_attempts
+         SET final_score=$1,review_feedback=$2,reviewed_by=$3,reviewed_at=NOW()
+         WHERE id=$4 AND tenant_id=$5 AND status='teacher_reviewed'`,
+        [revisedScore, response, req.user.id, item.attempt_id, req.user.tenant_id],
+      );
+      const incorrect = item.questions.reduce(
+        (count, question) => count + (item.answers[question.id] === question.answerIndex ? 0 : 1),
+        0,
+      );
+      await client.query(
+        `INSERT INTO learning_evidence
+           (user_id,topic,subject,score,previous_score,attempts,incorrect,time_minutes,
+            interest,prerequisites,assessment_attempt_id,verification_status,verified_by)
+         VALUES ($1,$2,$3,$4,$5,1,$6,0,'Teacher-reviewed result recheck',$7,$8,'teacher_reviewed',$9)
+         ON CONFLICT (assessment_attempt_id) WHERE assessment_attempt_id IS NOT NULL
+         DO UPDATE SET score=EXCLUDED.score,previous_score=EXCLUDED.previous_score,
+           verification_status='teacher_reviewed',verified_by=EXCLUDED.verified_by,created_at=NOW()`,
+        [
+          item.learner_id,item.assessment_title,item.subject,revisedScore,item.final_score,
+          incorrect,item.course_title,item.attempt_id,req.user.id,
+        ],
+      );
+    }
+    resolved = { request: updated.rows[0], learnerId: item.learner_id, requesterId: item.requested_by };
+    const recipients = new Set([Number(item.learner_id), Number(item.requested_by)]);
+    for (const recipientId of recipients) {
+      const notice = await client.query(
+        `INSERT INTO notifications(user_id,title,body)
+         VALUES ($1,'Assessment result recheck updated',$2)
+         RETURNING id,user_id,title,body,read_at,created_at`,
+        [
+          recipientId,
+          decision === "declined"
+            ? `The assigned educator could not complete the recheck request for ${item.assessment_title}.`
+            : decision === "score_updated"
+              ? `The educator updated the reviewed score for ${item.assessment_title} to ${revisedScore}%.`
+              : `The educator rechecked ${item.assessment_title}; the reviewed score remains ${item.final_score}%.`,
+        ],
+      );
+      notifications.push(notice.rows[0]);
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "learning.result_review.decision", "learning_result_review_request", requestId, {
+    decision,
+    revisedScore,
+  });
+  const recipients = new Set([Number(resolved.learnerId), Number(resolved.requesterId)]);
+  for (const notification of notifications) {
+    broadcast({ type: "notification", userId: notification.user_id, notification });
+  }
+  broadcast({ type: "learning-attempt-updated", userId: resolved.learnerId });
+  broadcast({ type: "learning-result-review-updated", tenantId: req.user.tenant_id });
+  res.json({ request: resolved.request });
+});
+
 const schoolworkReadableRoles = ["student", "parent", "teacher", "tutor", "admin", "system"];
 
 async function querySchoolworkRecords(req, kind = null, gradedOnly = false) {
@@ -4926,11 +8249,11 @@ async function querySchoolworkRecords(req, kind = null, gradedOnly = false) {
     throw Object.assign(new Error("This role cannot view schoolwork records."), { status: 403 });
   }
   return pool.query(
-    `SELECT i.id,i.kind,i.title,i.description,i.starts_at,i.due_at,i.max_score,
+    `SELECT i.id,i.kind,i.title,i.description,i.starts_at,i.due_at,i.max_score,i.rubric_criteria,
             c.id AS course_id,c.title AS course_title,c.subject,c.grade,
             r.learner_id,u.name AS learner_name,
             latest.id AS submission_id,latest.submission_number,latest.response_text,
-            latest.status AS submission_status,latest.score,latest.feedback,
+            latest.status AS submission_status,latest.score,latest.rubric_scores,latest.feedback,
             latest.submitted_at,latest.reviewed_at,
             COALESCE(latest.submitted_at > i.due_at,FALSE) AS is_late,
             COALESCE((
@@ -4945,7 +8268,7 @@ async function querySchoolworkRecords(req, kind = null, gradedOnly = false) {
      JOIN schoolwork_recipients r ON r.item_id=i.id AND r.tenant_id=i.tenant_id
      JOIN users u ON u.id=r.learner_id
      LEFT JOIN LATERAL (
-       SELECT s.id,s.submission_number,s.response_text,s.status,s.score,s.feedback,
+       SELECT s.id,s.submission_number,s.response_text,s.status,s.score,s.rubric_scores,s.feedback,
               s.submitted_at,s.reviewed_at
        FROM schoolwork_submissions s
        WHERE s.item_id=i.id AND s.learner_id=r.learner_id
@@ -5007,16 +8330,18 @@ app.post("/api/schoolwork", authenticate, requireRole("teacher", "tutor", "admin
   const description = learningText(req.body.description, 4000);
   const courseId = req.body.courseId;
   const maxScore = Number(req.body.maxScore);
+  const criteria = normalizeRubricCriteria(req.body.rubricCriteria, maxScore);
   const startsAt = kind === "exam" ? new Date(req.body.startsAt) : null;
   const dueAt = new Date(req.body.dueAt);
   const now = Date.now();
   if (!isLearningUuid(courseId) || !["assignment", "exam"].includes(kind) || !title
       || !Number.isInteger(maxScore) || maxScore < 1 || maxScore > 1000
+      || !criteria
       || Number.isNaN(dueAt.getTime()) || dueAt.getTime() <= now
       || dueAt.getTime() > now + 366 * 24 * 60 * 60 * 1000
       || (kind === "exam" && (Number.isNaN(startsAt.getTime())
         || startsAt.getTime() < now || startsAt.getTime() >= dueAt.getTime()))) {
-    return res.status(400).json({ error: "Provide a title, published course, valid future deadline, and maximum score from 1 to 1000. Exams also need a valid start time before their deadline." });
+    return res.status(400).json({ error: "Provide a title, published course, valid future deadline, and maximum score from 1 to 1000. Rubric criteria must be valid and total exactly the maximum score. Exams also need a valid start time before their deadline." });
   }
 
   const client = await pool.connect();
@@ -5052,10 +8377,10 @@ app.post("/api/schoolwork", authenticate, requireRole("teacher", "tutor", "admin
     }
     await client.query(
       `INSERT INTO schoolwork_items
-         (id,tenant_id,course_id,created_by,kind,title,description,starts_at,due_at,max_score)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+         (id,tenant_id,course_id,created_by,kind,title,description,starts_at,due_at,max_score,rubric_criteria)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)`,
       [itemId, req.user.tenant_id, courseId, req.user.id, kind, title, description,
-        startsAt?.toISOString() ?? null, dueAt.toISOString(), maxScore],
+        startsAt?.toISOString() ?? null, dueAt.toISOString(), maxScore, JSON.stringify(criteria)],
     );
     await client.query(
       `INSERT INTO schoolwork_recipients(item_id,tenant_id,learner_id)
@@ -5105,6 +8430,7 @@ app.post(
     next();
   },
   upload.array("files", 5),
+  scanUploadedFiles,
   async (req, res) => {
     const files = req.files || [];
     const responseText = typeof req.body.responseText === "string" ? req.body.responseText.trim() : "";
@@ -5158,11 +8484,11 @@ app.post(
       );
       for (const file of files) {
         const uploadResult = await client.query(
-          `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes)
-           VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+          `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+           VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
           [req.user.id, req.user.tenant_id,
             path.basename(String(file.originalname).replaceAll("\\", "/")).slice(0, 255),
-            file.filename, file.mimetype, file.size],
+            file.filename, file.mimetype, file.size, file.scanStatus],
         );
         await client.query(
           "INSERT INTO schoolwork_submission_files(submission_id,upload_id) VALUES ($1,$2)",
@@ -5178,6 +8504,23 @@ app.post(
          RETURNING id,user_id,title,body,read_at,created_at`,
         [item.id, "Learner submitted schoolwork", `${req.user.name} submitted ${item.title}.`],
       );
+      let rewardRecorded = false;
+      if (item.kind === "assignment") {
+        await ensureStudentRewardAccount(client, req.user);
+        await client.query(
+          "SELECT user_id FROM student_reward_accounts WHERE user_id=$1 AND tenant_id=$2 FOR UPDATE",
+          [req.user.id, req.user.tenant_id],
+        );
+        rewardRecorded = await addStudentRewardEvent(
+          client,
+          req.user,
+          `schoolwork-assignment:${item.id}`,
+          "earning",
+          "assignmentComplete",
+          { label: "Schoolwork assignment submitted", itemId: item.id, submissionId },
+          await getStudentRewardPolicy(client, req.user.tenant_id),
+        );
+      }
       await client.query("COMMIT");
       inTransaction = false;
       keepFiles = true;
@@ -5186,7 +8529,8 @@ app.post(
         broadcast({ type: "notification", userId: notification.user_id, notification });
       }
       broadcast({ type: "schoolwork-updated", tenantId: req.user.tenant_id });
-      res.status(201).json({ submission: { id: submissionId, itemId: item.id, status: "submitted", submissionNumber } });
+      if (rewardRecorded) broadcastStudentRewardChange(req.user);
+      res.status(201).json({ submission: { id: submissionId, itemId: item.id, status: "submitted", submissionNumber }, rewardRecorded });
     } catch (error) {
       if (client && inTransaction) await client.query("ROLLBACK");
       throw error;
@@ -5209,18 +8553,21 @@ app.post("/api/schoolwork/submissions/:submissionId/review", authenticate, requi
   const { submissionId } = req.params;
   const decision = learningText(req.body.decision, 20);
   const feedback = learningText(req.body.feedback, 2000);
-  const score = req.body.score === undefined || req.body.score === "" ? null : Number(req.body.score);
+  const legacyScore = req.body.score === undefined || req.body.score === "" ? null : Number(req.body.score);
+  let rubricScores = Array.isArray(req.body.rubricScores)
+    ? req.body.rubricScores.map(Number)
+    : null;
   if (!isLearningUuid(submissionId) || !["graded", "needs_revision"].includes(decision) || !feedback
-      || (decision === "graded" && (!Number.isInteger(score) || score < 0))
-      || (score !== null && (!Number.isInteger(score) || score < 0))) {
-    return res.status(400).json({ error: "Provide a valid review decision and feedback; grading also requires a whole-number score." });
+      || (legacyScore !== null && (!Number.isInteger(legacyScore) || legacyScore < 0))
+      || (rubricScores && rubricScores.some((value) => !Number.isInteger(value) || value < 0))) {
+    return res.status(400).json({ error: "Provide a valid review decision and feedback; rubric scores must be whole numbers." });
   }
   const client = await pool.connect();
   let reviewed;
   try {
     await client.query("BEGIN");
     const result = await client.query(
-      `SELECT s.id,s.item_id,s.learner_id,s.status,i.course_id,i.title,i.max_score
+      `SELECT s.id,s.item_id,s.learner_id,s.status,i.course_id,i.title,i.max_score,i.rubric_criteria
        FROM schoolwork_submissions s
        JOIN schoolwork_items i ON i.id=s.item_id AND i.tenant_id=$2
        WHERE s.id=$1
@@ -5236,9 +8583,26 @@ app.post("/api/schoolwork/submissions/:submissionId/review", authenticate, requi
       return res.status(404).json({ error: "Latest submitted work was not found or has already been reviewed." });
     }
     const submission = result.rows[0];
-    if (decision === "graded" && score > submission.max_score) {
-      await client.query("ROLLBACK");
-      return res.status(400).json({ error: `Score cannot exceed ${submission.max_score}.` });
+    const criteria = Array.isArray(submission.rubric_criteria) && submission.rubric_criteria.length
+      ? submission.rubric_criteria
+      : [{ criterion: "Overall quality", maxPoints: submission.max_score }];
+    let score = null;
+    if (decision === "graded") {
+      if (rubricScores === null && legacyScore !== null && criteria.length === 1) {
+        rubricScores = [legacyScore];
+      }
+      if (!rubricScores || rubricScores.length !== criteria.length
+          || rubricScores.some((value, index) => value > criteria[index].maxPoints)) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: "Enter a valid score for every rubric criterion, within its point limit." });
+      }
+      score = sumRubricScores(criteria, rubricScores, submission.max_score);
+      if (score === null) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: "Rubric scores exceed a criterion or the assignment maximum." });
+      }
+    } else {
+      rubricScores = [];
     }
     if (!["admin", "system"].includes(req.user.role)) {
       const assigned = await client.query(
@@ -5252,10 +8616,10 @@ app.post("/api/schoolwork/submissions/:submissionId/review", authenticate, requi
     }
     reviewed = await client.query(
       `UPDATE schoolwork_submissions
-       SET status=$1,score=$2,feedback=$3,reviewed_by=$4,reviewed_at=NOW()
-       WHERE id=$5
-       RETURNING id,item_id,learner_id,status,score,feedback,reviewed_at`,
-      [decision, decision === "graded" ? score : null, feedback, req.user.id, submissionId],
+       SET status=$1,score=$2,rubric_scores=$3::jsonb,feedback=$4,reviewed_by=$5,reviewed_at=NOW()
+       WHERE id=$6
+       RETURNING id,item_id,learner_id,status,score,rubric_scores,feedback,reviewed_at`,
+      [decision, score, JSON.stringify(rubricScores), feedback, req.user.id, submissionId],
     );
     const notifications = await client.query(
       `INSERT INTO notifications(user_id,title,body)
@@ -5297,7 +8661,7 @@ app.get("/api/schoolwork/submissions/:submissionId/files/:uploadId", authenticat
      JOIN uploads file ON file.id=sf.upload_id
      JOIN schoolwork_submissions s ON s.id=sf.submission_id
      JOIN schoolwork_items i ON i.id=s.item_id AND i.tenant_id=file.tenant_id
-     WHERE s.id=$1 AND file.id=$2 AND i.tenant_id=$3
+     WHERE s.id=$1 AND file.id=$2 AND i.tenant_id=$3 AND file.scan_status='clean'
        AND (
          s.learner_id=$4
          OR ($5='parent' AND EXISTS (
@@ -5605,24 +8969,452 @@ app.get("/api/invoices", authenticate, async (req, res) => {
     return res.status(403).json({ error: "Invoices are restricted to the family and finance roles." });
   }
   const result = req.user.role === "parent"
-    ? await pool.query("SELECT * FROM invoices WHERE user_id=$1 AND tenant_id=$2 ORDER BY created_at DESC", [req.user.id, req.user.tenant_id])
+    ? await pool.query(
+      `SELECT id,invoice_ref,plan,plan_code,amount_paisa,currency,status,payment_reference,
+         provider_transaction_ref,provider_response_code,created_at,updated_at
+       FROM invoices WHERE user_id=$1 AND tenant_id=$2 ORDER BY created_at DESC`,
+      [req.user.id, req.user.tenant_id],
+    )
     : await pool.query("SELECT i.*,u.name,u.email FROM invoices i JOIN users u ON u.id=i.user_id WHERE i.tenant_id=$1 ORDER BY i.created_at DESC", [req.user.tenant_id]);
   res.json({ invoices: result.rows });
 });
 
 app.post("/api/checkout", authenticate, requireRole("parent"), async (req, res) => {
-  const { plan, amountPaisa } = req.body;
-  if (!plan) return res.status(400).json({ error: "Plan is required." });
-  const amount = Number.isInteger(amountPaisa) && amountPaisa >= 0 ? amountPaisa : 0;
+  if (!jazzcashCheckoutEnabled) {
+    return res.status(503).json({
+      error: "Local JazzCash sandbox checkout is not configured. Set the sandbox merchant ID, password, integrity salt, and local return URL in your .env file.",
+    });
+  }
+  const offerId = typeof req.body?.offerId === "string" ? req.body.offerId : "";
+  const offer = publicPlanOfferById.get(offerId);
+  if (!offer) return res.status(400).json({ error: "Choose an available plan." });
   const invoiceRef = `INV-${new Date().getFullYear()}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+  const txnRef = generateJazzCashTransactionRef();
+  const checkout = createJazzCashCheckout({
+    ...jazzcashCredentials,
+    returnUrl: jazzcashReturnUrl,
+    amountPaisa: offer.amountPaisa,
+    invoiceRef,
+    txnRef,
+  });
   const result = await pool.query(
-    `INSERT INTO invoices(invoice_ref,user_id,tenant_id,plan,amount_paisa,status)
-     VALUES ($1,$2,$3,$4,$5,'pending_manual') RETURNING *`,
-    [invoiceRef, req.user.id, req.user.tenant_id, plan, amount],
+    `INSERT INTO invoices(invoice_ref,user_id,tenant_id,plan,plan_code,amount_paisa,currency,status,provider_transaction_ref)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,'pending_online',$8)
+     RETURNING id,invoice_ref,plan,plan_code,amount_paisa,currency,status,created_at`,
+    [invoiceRef, req.user.id, req.user.tenant_id, offer.name, offer.id, offer.amountPaisa, offer.currency, txnRef],
   );
-  await audit(req, "invoice.create", "invoice", String(result.rows[0].id), { manual: true, plan });
+  await audit(req, "invoice.create", "invoice", String(result.rows[0].id), {
+    provider: "jazzcash-sandbox",
+    planCode: offer.id,
+    amountPaisa: offer.amountPaisa,
+  });
   broadcast({ type: "invoice-created", invoice: result.rows[0] });
-  res.status(201).json({ invoice: result.rows[0], message: "Manual-payment invoice created. No payment was taken." });
+  res.status(201).json({
+    invoice: result.rows[0],
+    checkout,
+    message: "Invoice created. Complete the JazzCash sandbox checkout; access activates only after the signed payment response is verified.",
+  });
+});
+
+async function handleJazzCashReturn(req, res) {
+  if (!jazzcashCheckoutEnabled) {
+    return res.status(503).send("Local JazzCash sandbox checkout is not configured.");
+  }
+  const source = req.method === "GET" ? req.query : req.body;
+  const fields = Object.fromEntries(Object.entries(source || {})
+    .filter(([, value]) => typeof value === "string"));
+  if (!verifyJazzCashCallback(fields, jazzcashCredentials.integritySalt)) {
+    return res.status(400).send("JazzCash payment response could not be verified.");
+  }
+  const invoiceResult = await pool.query(
+    `SELECT id,invoice_ref,user_id,tenant_id,plan,plan_code,amount_paisa,currency,status,
+       provider_transaction_ref
+     FROM invoices WHERE provider_transaction_ref=$1`,
+    [fields.pp_TxnRefNo],
+  );
+  if (!invoiceResult.rowCount) return res.status(404).send("No matching checkout was found.");
+  const invoice = invoiceResult.rows[0];
+  if (fields.pp_MerchantID !== jazzcashCredentials.merchantId
+    || fields.pp_Amount !== String(invoice.amount_paisa)
+    || fields.pp_BillReference !== invoice.invoice_ref
+    || fields.pp_TxnCurrency !== invoice.currency
+    || fields.pp_TxnRefNo !== invoice.provider_transaction_ref) {
+    return res.status(400).send("JazzCash response does not match the invoice.");
+  }
+
+  const responseCode = fields.pp_ResponseCode;
+  if (responseCode !== "000") {
+    await pool.query(
+      `UPDATE invoices SET status='failed_online',provider_response_code=$1,updated_at=NOW()
+       WHERE id=$2 AND status='pending_online'`,
+      [responseCode, invoice.id],
+    );
+    await audit(
+      { user: { id: invoice.user_id, tenant_id: invoice.tenant_id } },
+      "invoice.payment_online_failed",
+      "invoice",
+      String(invoice.id),
+      { responseCode },
+    );
+    return res.redirect(303, "/#invoices");
+  }
+
+  const client = await pool.connect();
+  let updatedInvoice;
+  let paymentAccount;
+  try {
+    await client.query("BEGIN");
+    const locked = await client.query("SELECT * FROM invoices WHERE id=$1 FOR UPDATE", [invoice.id]);
+    if (!locked.rowCount) throw new Error("Checkout invoice no longer exists.");
+    if (locked.rows[0].status === "paid_online") {
+      await client.query("COMMIT");
+      return res.redirect(303, "/#invoices");
+    }
+    if (locked.rows[0].status !== "pending_online") {
+      await client.query("ROLLBACK");
+      return res.status(409).send("This checkout is no longer pending.");
+    }
+    await client.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [invoice.user_id]);
+    const latestSubscription = await client.query(
+      `SELECT GREATEST(COALESCE(MAX(ends_at),NOW()),NOW()) AS starts_at
+       FROM plan_subscriptions
+       WHERE user_id=$1 AND tenant_id=$2 AND plan_code=$3 AND status='active' AND ends_at>NOW()`,
+      [invoice.user_id, invoice.tenant_id, invoice.plan_code],
+    );
+    const startsAt = latestSubscription.rows[0].starts_at;
+    await client.query(
+      `INSERT INTO plan_subscriptions(invoice_id,user_id,tenant_id,plan_code,plan,status,starts_at,ends_at)
+       VALUES ($1,$2,$3,$4,$5,'active',$6,$6::timestamptz+INTERVAL '1 month')
+       ON CONFLICT (invoice_id) DO NOTHING`,
+      [invoice.id, invoice.user_id, invoice.tenant_id, invoice.plan_code, invoice.plan, startsAt],
+    );
+    const updated = await client.query(
+      `UPDATE invoices
+       SET status='paid_online',provider_response_code=$1,
+           payment_reference=$2,updated_at=NOW()
+       WHERE id=$3 AND status='pending_online'
+       RETURNING id,invoice_ref,plan,plan_code,status`,
+      [responseCode, fields.pp_RetreivalReferenceNo || fields.pp_RetreivalReferenceNumber || null, invoice.id],
+    );
+    if (!updated.rowCount) throw new Error("Checkout invoice status changed before activation.");
+    updatedInvoice = updated.rows[0];
+    paymentAccount = { id: invoice.user_id, tenant_id: invoice.tenant_id };
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit({ user: paymentAccount }, "invoice.payment_online_verified", "invoice", String(invoice.id), {
+    provider: "jazzcash-sandbox",
+    planCode: invoice.plan_code,
+  });
+  broadcast({ type: "invoice-updated", invoice: updatedInvoice });
+  broadcast({ type: "plan-entitlement-updated", userId: invoice.user_id, planCode: invoice.plan_code });
+  res.redirect(303, "/#invoices");
+}
+
+app.post(
+  "/api/payments/jazzcash/return",
+  express.urlencoded({ extended: false, limit: "16kb" }),
+  handleJazzCashReturn,
+);
+app.get("/api/payments/jazzcash/return", handleJazzCashReturn);
+
+app.get("/api/plan-subscriptions", authenticate, requireRole("parent"), async (req, res) => {
+  await pool.query(
+    `UPDATE plan_subscriptions SET status='expired',updated_at=NOW()
+     WHERE user_id=$1 AND tenant_id=$2 AND status='active' AND ends_at<=NOW()`,
+    [req.user.id, req.user.tenant_id],
+  );
+  const result = await pool.query(
+    `SELECT id,invoice_id,plan_code,plan,status,starts_at AS "startsAt",ends_at AS "endsAt"
+     FROM plan_subscriptions
+     WHERE user_id=$1 AND tenant_id=$2
+     ORDER BY starts_at DESC,id DESC`,
+    [req.user.id, req.user.tenant_id],
+  );
+  res.set("Cache-Control", "no-store");
+  res.json({ subscriptions: result.rows });
+});
+
+const familyPlannerAccess = [
+  authenticate,
+  requireRole("parent"),
+  requirePlanEntitlement("family-home-school"),
+];
+
+app.get("/api/family/planner", ...familyPlannerAccess, async (req, res) => {
+  const [routines, goals, expenses, activities, learners] = await Promise.all([
+    pool.query(
+      `SELECT r.id,r.title,r.category,r.weekdays,r.time_of_day AS "timeOfDay",
+         r.duration_minutes AS "durationMinutes",r.support_note AS "supportNote",
+         r.is_active AS "isActive",r.learner_id AS "learnerId",u.name AS "learnerName",
+         r.created_at AS "createdAt"
+       FROM family_planner_routines r LEFT JOIN users u ON u.id=r.learner_id
+       WHERE r.tenant_id=$1 AND r.user_id=$2 ORDER BY r.is_active DESC,r.time_of_day,r.created_at DESC`,
+      [req.user.tenant_id, req.user.id],
+    ),
+    pool.query(
+      `SELECT g.id,g.title,g.category,g.target,g.review_date AS "reviewDate",
+         g.support_note AS "supportNote",g.status,g.learner_id AS "learnerId",
+         u.name AS "learnerName",g.created_at AS "createdAt"
+       FROM family_planner_goals g LEFT JOIN users u ON u.id=g.learner_id
+       WHERE g.tenant_id=$1 AND g.user_id=$2 ORDER BY g.created_at DESC`,
+      [req.user.tenant_id, req.user.id],
+    ),
+    pool.query(
+      `SELECT e.id,e.title,e.category,e.amount_paisa AS "amountPaisa",e.currency,
+         e.expense_date AS "expenseDate",e.note,e.learner_id AS "learnerId",
+         u.name AS "learnerName",e.created_at AS "createdAt"
+       FROM family_planner_expenses e LEFT JOIN users u ON u.id=e.learner_id
+       WHERE e.tenant_id=$1 AND e.user_id=$2 ORDER BY e.expense_date DESC,e.created_at DESC`,
+      [req.user.tenant_id, req.user.id],
+    ),
+    pool.query(
+      `SELECT a.id,a.title,a.category,a.starts_at AS "startsAt",
+         a.duration_minutes AS "durationMinutes",a.note,a.status,
+         a.learner_id AS "learnerId",u.name AS "learnerName",a.created_at AS "createdAt"
+       FROM family_planner_activities a LEFT JOIN users u ON u.id=a.learner_id
+       WHERE a.tenant_id=$1 AND a.user_id=$2 ORDER BY a.starts_at DESC,a.created_at DESC`,
+      [req.user.tenant_id, req.user.id],
+    ),
+    pool.query(
+      `SELECT u.id,u.name
+       FROM family_links f JOIN users u ON u.id=f.learner_id
+       WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.revoked_at IS NULL
+       ORDER BY f.created_at DESC`,
+      [req.user.tenant_id, req.user.id],
+    ),
+  ]);
+  res.set("Cache-Control", "no-store");
+  res.json({
+    routines: routines.rows,
+    goals: goals.rows,
+    expenses: expenses.rows,
+    activities: activities.rows,
+    learners: learners.rows,
+  });
+});
+
+app.post("/api/family/planner/routines", ...familyPlannerAccess, async (req, res) => {
+  const title = plannerText(req.body?.title, 120);
+  const category = plannerText(req.body?.category, 40);
+  const weekdaysInput = req.body?.weekdays;
+  const weekdays = Array.isArray(weekdaysInput)
+    ? [...new Set(weekdaysInput.map(String).filter((value) => /^[0-6]$/.test(value)).map(Number))].sort()
+    : [];
+  const time = typeof req.body?.time === "string" ? req.body.time : "";
+  const durationMinutes = Number(req.body?.durationMinutes);
+  const supportNote = plannerText(req.body?.supportNote ?? "", 500);
+  const learnerId = req.body?.learnerId == null || req.body.learnerId === "" ? null : Number(req.body.learnerId);
+  if (!title || !familyPlannerRoutineCategories.has(category) || weekdays.length < 1
+    || weekdays.length !== weekdaysInput.length || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)
+    || !Number.isInteger(durationMinutes) || durationMinutes < 5 || durationMinutes > 480
+    || (req.body?.supportNote && !supportNote)
+    || (learnerId !== null && (!Number.isSafeInteger(learnerId) || learnerId < 1
+      || !await validateFamilyPlannerLearner(req, learnerId)))) {
+    return res.status(400).json({ error: "Enter a valid routine, at least one weekday, time, duration, and linked learner." });
+  }
+  const result = await pool.query(
+    `INSERT INTO family_planner_routines(
+       id,tenant_id,user_id,learner_id,title,category,weekdays,time_of_day,duration_minutes,support_note
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7::smallint[],$8::time,$9,$10)
+     RETURNING id,title,category,weekdays,time_of_day AS "timeOfDay",
+       duration_minutes AS "durationMinutes",support_note AS "supportNote",
+       is_active AS "isActive",learner_id AS "learnerId",created_at AS "createdAt"`,
+    [crypto.randomUUID(), req.user.tenant_id, req.user.id, learnerId, title, category, weekdays, time, durationMinutes, supportNote],
+  );
+  await audit(req, "family_planner.routine_created", "family_planner_routine", result.rows[0].id, { category });
+  res.status(201).json({ routine: result.rows[0] });
+});
+
+app.patch("/api/family/planner/routines/:id", ...familyPlannerAccess, async (req, res) => {
+  if (!isUuid(req.params.id) || typeof req.body?.isActive !== "boolean") {
+    return res.status(400).json({ error: "Choose a valid routine and active status." });
+  }
+  const result = await pool.query(
+    `UPDATE family_planner_routines SET is_active=$1,updated_at=NOW()
+     WHERE id=$2 AND tenant_id=$3 AND user_id=$4 RETURNING id,is_active AS "isActive"`,
+    [req.body.isActive, req.params.id, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Routine not found." });
+  await audit(req, "family_planner.routine_updated", "family_planner_routine", req.params.id, { isActive: req.body.isActive });
+  res.json({ routine: result.rows[0] });
+});
+
+app.delete("/api/family/planner/routines/:id", ...familyPlannerAccess, async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: "Routine not found." });
+  const result = await pool.query(
+    "DELETE FROM family_planner_routines WHERE id=$1 AND tenant_id=$2 AND user_id=$3 RETURNING id",
+    [req.params.id, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Routine not found." });
+  await audit(req, "family_planner.routine_deleted", "family_planner_routine", req.params.id);
+  res.json({ message: "Routine deleted." });
+});
+
+app.post("/api/family/planner/goals", ...familyPlannerAccess, async (req, res) => {
+  const title = plannerText(req.body?.title, 120);
+  const category = plannerText(req.body?.category, 40);
+  const target = plannerText(req.body?.target, 240);
+  const reviewDate = req.body?.reviewDate || null;
+  const supportNote = plannerText(req.body?.supportNote ?? "", 500);
+  const learnerId = req.body?.learnerId == null || req.body.learnerId === "" ? null : Number(req.body.learnerId);
+  if (!title || !familyPlannerGoalCategories.has(category) || !target || !isPlannerDate(reviewDate, true)
+    || (req.body?.supportNote && !supportNote)
+    || (learnerId !== null && (!Number.isSafeInteger(learnerId) || learnerId < 1
+      || !await validateFamilyPlannerLearner(req, learnerId)))) {
+    return res.status(400).json({ error: "Enter a valid goal, target, optional review date, and linked learner." });
+  }
+  const result = await pool.query(
+    `INSERT INTO family_planner_goals(id,tenant_id,user_id,learner_id,title,category,target,review_date,support_note)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+     RETURNING id,title,category,target,review_date AS "reviewDate",support_note AS "supportNote",
+       status,learner_id AS "learnerId",created_at AS "createdAt"`,
+    [crypto.randomUUID(), req.user.tenant_id, req.user.id, learnerId, title, category, target, reviewDate, supportNote],
+  );
+  await audit(req, "family_planner.goal_created", "family_planner_goal", result.rows[0].id, { category });
+  broadcast({ type: "family-planner-updated", userId: req.user.id, tenantId: req.user.tenant_id });
+  res.status(201).json({ goal: result.rows[0] });
+});
+
+app.patch("/api/family/planner/goals/:id", ...familyPlannerAccess, async (req, res) => {
+  const status = req.body?.status;
+  if (!isUuid(req.params.id) || !["active", "completed", "paused"].includes(status)) {
+    return res.status(400).json({ error: "Choose a valid goal status." });
+  }
+  const result = await pool.query(
+    `UPDATE family_planner_goals SET status=$1,updated_at=NOW()
+     WHERE id=$2 AND tenant_id=$3 AND user_id=$4 RETURNING id,status`,
+    [status, req.params.id, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Goal not found." });
+  await audit(req, "family_planner.goal_updated", "family_planner_goal", req.params.id, { status });
+  broadcast({ type: "family-planner-updated", userId: req.user.id, tenantId: req.user.tenant_id });
+  res.json({ goal: result.rows[0] });
+});
+
+app.delete("/api/family/planner/goals/:id", ...familyPlannerAccess, async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: "Goal not found." });
+  const result = await pool.query(
+    "DELETE FROM family_planner_goals WHERE id=$1 AND tenant_id=$2 AND user_id=$3 RETURNING id",
+    [req.params.id, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Goal not found." });
+  await audit(req, "family_planner.goal_deleted", "family_planner_goal", req.params.id);
+  broadcast({ type: "family-planner-updated", userId: req.user.id, tenantId: req.user.tenant_id });
+  res.json({ message: "Goal deleted." });
+});
+
+app.post("/api/family/planner/expenses", ...familyPlannerAccess, async (req, res) => {
+  const title = plannerText(req.body?.title, 120);
+  const category = plannerText(req.body?.category, 40);
+  const amountText = typeof req.body?.amountPkr === "string" ? req.body.amountPkr.trim() : String(req.body?.amountPkr ?? "");
+  const expenseDate = req.body?.expenseDate;
+  const note = plannerText(req.body?.note ?? "", 500);
+  const learnerId = req.body?.learnerId == null || req.body.learnerId === "" ? null : Number(req.body.learnerId);
+  if (!title || !familyPlannerExpenseCategories.has(category) || !/^\d{1,7}(?:\.\d{1,2})?$/.test(amountText)
+    || !isPlannerDate(expenseDate) || (req.body?.note && !note)
+    || (learnerId !== null && (!Number.isSafeInteger(learnerId) || learnerId < 1
+      || !await validateFamilyPlannerLearner(req, learnerId)))) {
+    return res.status(400).json({ error: "Enter a valid expense description, category, amount, date, and linked learner." });
+  }
+  const amountPaisa = Math.round(Number(amountText) * 100);
+  const result = await pool.query(
+    `INSERT INTO family_planner_expenses(
+       id,tenant_id,user_id,learner_id,title,category,amount_paisa,expense_date,note
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+     RETURNING id,title,category,amount_paisa AS "amountPaisa",currency,
+       expense_date AS "expenseDate",note,learner_id AS "learnerId",created_at AS "createdAt"`,
+    [crypto.randomUUID(), req.user.tenant_id, req.user.id, learnerId, title, category, amountPaisa, expenseDate, note],
+  );
+  await audit(req, "family_planner.expense_created", "family_planner_expense", result.rows[0].id, { category, amountPaisa });
+  res.status(201).json({ expense: result.rows[0] });
+});
+
+app.delete("/api/family/planner/expenses/:id", ...familyPlannerAccess, async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: "Expense not found." });
+  const result = await pool.query(
+    "DELETE FROM family_planner_expenses WHERE id=$1 AND tenant_id=$2 AND user_id=$3 RETURNING id",
+    [req.params.id, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Expense not found." });
+  await audit(req, "family_planner.expense_deleted", "family_planner_expense", req.params.id);
+  res.json({ message: "Expense deleted." });
+});
+
+app.post("/api/family/planner/activities", ...familyPlannerAccess, async (req, res) => {
+  const title = plannerText(req.body?.title, 120);
+  const category = plannerText(req.body?.category, 40);
+  const startsAt = typeof req.body?.startsAt === "string" ? req.body.startsAt : "";
+  const parsedStart = new Date(startsAt);
+  const durationMinutes = Number(req.body?.durationMinutes);
+  const note = plannerText(req.body?.note ?? "", 500);
+  const learnerId = req.body?.learnerId == null || req.body.learnerId === "" ? null : Number(req.body.learnerId);
+  if (!title || !familyPlannerActivityCategories.has(category)
+    || !isPlannerDateTime(startsAt) || Number.isNaN(parsedStart.getTime())
+    || !Number.isInteger(durationMinutes) || durationMinutes < 5 || durationMinutes > 480
+    || (req.body?.note && !note)
+    || (learnerId !== null && (!Number.isSafeInteger(learnerId) || learnerId < 1
+      || !await validateFamilyPlannerLearner(req, learnerId)))) {
+    return res.status(400).json({ error: "Enter a valid activity, date and time, duration, and linked learner." });
+  }
+  const result = await pool.query(
+    `INSERT INTO family_planner_activities(
+       id,tenant_id,user_id,learner_id,title,category,starts_at,duration_minutes,note
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+     RETURNING id,title,category,starts_at AS "startsAt",duration_minutes AS "durationMinutes",
+       note,status,learner_id AS "learnerId",created_at AS "createdAt"`,
+    [crypto.randomUUID(), req.user.tenant_id, req.user.id, learnerId, title, category, parsedStart.toISOString(), durationMinutes, note],
+  );
+  await audit(req, "family_planner.activity_created", "family_planner_activity", result.rows[0].id, { category });
+  res.status(201).json({ activity: result.rows[0] });
+});
+
+app.patch("/api/family/planner/activities/:id", ...familyPlannerAccess, async (req, res) => {
+  const status = req.body?.status;
+  if (!isUuid(req.params.id) || !["planned", "completed", "cancelled"].includes(status)) {
+    return res.status(400).json({ error: "Choose a valid activity status." });
+  }
+  const result = await pool.query(
+    `UPDATE family_planner_activities SET status=$1,updated_at=NOW()
+     WHERE id=$2 AND tenant_id=$3 AND user_id=$4 RETURNING id,status`,
+    [status, req.params.id, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Activity not found." });
+  await audit(req, "family_planner.activity_updated", "family_planner_activity", req.params.id, { status });
+  res.json({ activity: result.rows[0] });
+});
+
+app.delete("/api/family/planner/activities/:id", ...familyPlannerAccess, async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: "Activity not found." });
+  const result = await pool.query(
+    "DELETE FROM family_planner_activities WHERE id=$1 AND tenant_id=$2 AND user_id=$3 RETURNING id",
+    [req.params.id, req.user.tenant_id, req.user.id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Activity not found." });
+  await audit(req, "family_planner.activity_deleted", "family_planner_activity", req.params.id);
+  res.json({ message: "Activity deleted." });
+});
+
+app.post("/api/invoices/:id/payment-reference", authenticate, requireRole("parent"), async (req, res) => {
+  const invoiceId = Number(req.params.id);
+  const reference = typeof req.body?.paymentReference === "string" ? req.body.paymentReference.trim() : "";
+  if (!Number.isSafeInteger(invoiceId) || invoiceId < 1 || reference.length < 4 || reference.length > 120
+    || /[\u0000-\u001f\u007f]/.test(reference)) {
+    return res.status(400).json({ error: "Enter a valid JazzCash transaction reference (4–120 characters)." });
+  }
+  const result = await pool.query(
+    `UPDATE invoices SET payment_reference=$1,updated_at=NOW()
+     WHERE id=$2 AND user_id=$3 AND tenant_id=$4 AND status='pending_manual' AND plan_code IS NOT NULL
+     RETURNING id,invoice_ref,payment_reference AS "paymentReference",status`,
+    [reference, invoiceId, req.user.id, req.user.tenant_id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Pending plan invoice not found." });
+  await audit(req, "invoice.payment_reference", "invoice", String(invoiceId), { submitted: true });
+  res.json({ invoice: result.rows[0], message: "Transaction reference sent to Finance for verification." });
 });
 
 app.post("/api/invoices/:id/manual-status", authenticate, requireRole("finance", "admin", "system"), async (req, res) => {
@@ -5631,14 +9423,56 @@ app.post("/api/invoices/:id/manual-status", authenticate, requireRole("finance",
   if (!["paid_manual", "void", "cancelled"].includes(status)) {
     return res.status(400).json({ error: "Use paid_manual, void, or cancelled." });
   }
-  const result = await pool.query(
-    "UPDATE invoices SET status=$1,manual_reference=$2,updated_at=NOW() WHERE id=$3 AND tenant_id=$4 RETURNING *",
-    [status, reference, Number(req.params.id), req.user.tenant_id],
-  );
-  if (!result.rowCount) return res.status(404).json({ error: "Invoice not found." });
+  const invoiceId = Number(req.params.id);
+  if (!Number.isSafeInteger(invoiceId) || invoiceId < 1) return res.status(400).json({ error: "Invoice not found." });
+  const client = await pool.connect();
+  let invoice;
+  try {
+    await client.query("BEGIN");
+    const existing = await client.query(
+      "SELECT * FROM invoices WHERE id=$1 AND tenant_id=$2 FOR UPDATE",
+      [invoiceId, req.user.tenant_id],
+    );
+    if (!existing.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Invoice not found." });
+    }
+    invoice = existing.rows[0];
+    if (invoice.plan_code && status === "paid_manual" && !invoice.payment_reference) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "The customer must submit a JazzCash transaction reference before Finance can verify this plan invoice." });
+    }
+    const result = await client.query(
+      "UPDATE invoices SET status=$1,manual_reference=$2,updated_at=NOW() WHERE id=$3 AND tenant_id=$4 RETURNING *",
+      [status, reference, invoiceId, req.user.tenant_id],
+    );
+    invoice = result.rows[0];
+    if (invoice.plan_code && status === "paid_manual" && existing.rows[0].status !== "paid_manual") {
+      const offer = publicPlanOfferById.get(invoice.plan_code);
+      if (!offer) throw new Error(`Unknown plan code on invoice ${invoiceId}.`);
+      await client.query(
+        `INSERT INTO plan_subscriptions(invoice_id,user_id,tenant_id,plan_code,plan,status,starts_at,ends_at)
+         VALUES ($1,$2,$3,$4,$5,'active',NOW(),NOW()+INTERVAL '1 month')
+         ON CONFLICT (invoice_id) DO UPDATE SET status='active',starts_at=NOW(),
+           ends_at=NOW()+INTERVAL '1 month',updated_at=NOW()`,
+        [invoice.id, invoice.user_id, invoice.tenant_id, offer.id, offer.name],
+      );
+    } else if (invoice.plan_code && ["void", "cancelled"].includes(status)) {
+      await client.query(
+        "UPDATE plan_subscriptions SET status='cancelled',updated_at=NOW() WHERE invoice_id=$1 AND status='active'",
+        [invoice.id],
+      );
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
   await audit(req, "invoice.manual_status", "invoice", req.params.id, { status, reference });
-  broadcast({ type: "invoice-updated", invoice: result.rows[0] });
-  res.json({ invoice: result.rows[0] });
+  broadcast({ type: "invoice-updated", invoice });
+  res.json({ invoice });
 });
 
 app.post("/api/refunds", authenticate, async (req, res) => {
@@ -6196,7 +10030,7 @@ app.post("/api/notifications", authenticate, async (req, res) => {
   res.status(201).json({ notification: result.rows[0] });
 });
 
-app.post("/api/upload", authenticate, upload.single("file"), async (req, res) => {
+app.post("/api/upload", authenticate, upload.single("file"), scanUploadedFiles, async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "Choose a file." });
   const forbidden = /\.(exe|bat|cmd|com|scr|js|vbs|msi)$/i.test(req.file.originalname);
   if (forbidden) {
@@ -6204,20 +10038,149 @@ app.post("/api/upload", authenticate, upload.single("file"), async (req, res) =>
     return res.status(400).json({ error: "This file type is blocked by the local upload policy." });
   }
   const result = await pool.query(
-    "INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *",
-    [req.user.id, req.user.tenant_id, req.file.originalname, req.file.filename, req.file.mimetype, req.file.size],
+    "INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *",
+    [req.user.id, req.user.tenant_id, req.file.originalname, req.file.filename, req.file.mimetype, req.file.size, req.file.scanStatus],
   );
   await audit(req, "file.upload", "upload", String(result.rows[0].id), { name: req.file.originalname, size: req.file.size });
-  res.status(201).json({ upload: result.rows[0], note: "File stored locally. Basic extension policy applied; no third-party antivirus engine is configured." });
+  res.status(201).json({ upload: result.rows[0], note: "File stored locally after a clean ClamAV malware scan." });
+});
+
+app.get("/api/content-intake", authenticate, requireRole("content", "admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT i.id,i.board,i.grade,i.subject,i.chapter_edition,i.license_reference,
+            i.status,i.reviewer_note,i.created_at,i.updated_at,
+            f.original_name,f.size_bytes,f.scan_status,
+            creator.name AS creator_name,reviewer.name AS reviewer_name
+     FROM content_intake_items i
+     JOIN uploads f ON f.id=i.upload_id AND f.scan_status='clean'
+     JOIN users creator ON creator.id=i.created_by
+     LEFT JOIN users reviewer ON reviewer.id=i.reviewer_id
+     WHERE i.tenant_id=$1
+     ORDER BY i.created_at DESC LIMIT 200`,
+    [req.user.tenant_id],
+  );
+  res.json({ items: result.rows });
+});
+
+app.get("/api/content-intake/:itemId/file", authenticate, requireRole("content", "admin", "system"), async (req, res, next) => {
+  if (!isUuid(req.params.itemId)) return res.status(400).json({ error: "A valid content intake ID is required." });
+  const result = await pool.query(
+    `SELECT f.stored_name,f.original_name
+     FROM content_intake_items i
+     JOIN uploads f ON f.id=i.upload_id AND f.scan_status='clean'
+     WHERE i.id=$1 AND i.tenant_id=$2`,
+    [req.params.itemId, req.user.tenant_id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Scanned content file not found in this tenant." });
+  res.download(path.join(uploadDirectory, result.rows[0].stored_name), result.rows[0].original_name, (error) => {
+    if (error && !res.headersSent) next(error);
+  });
+});
+
+app.post(
+  "/api/content-intake",
+  authenticate,
+  requireRole("content", "admin", "system"),
+  upload.single("file"),
+  scanUploadedFiles,
+  async (req, res) => {
+    const file = req.file;
+    if (!file) return res.status(400).json({ error: "Choose a licensed content file to submit." });
+    const originalName = path.basename(String(file.originalname).replaceAll("\\", "/")).slice(0, 255);
+    const extension = path.extname(originalName).toLowerCase();
+    const board = String(req.body.board || "").trim();
+    const grade = String(req.body.grade || "").trim();
+    const subject = String(req.body.subject || "").trim();
+    const chapterEdition = String(req.body.chapterEdition || "").trim();
+    const licenseReference = String(req.body.licenseReference || "").trim();
+    if (![".pdf", ".doc", ".docx", ".txt", ".rtf"].includes(extension)
+      || !board || board.length > 100 || !grade || grade.length > 40
+      || !subject || subject.length > 100 || !chapterEdition || chapterEdition.length > 160
+      || !licenseReference || licenseReference.length > 1000) {
+      await fs.promises.rm(file.path, { force: true });
+      return res.status(400).json({ error: "Provide a supported PDF/document/text file and complete valid curriculum and license metadata." });
+    }
+
+    const client = await pool.connect();
+    let item;
+    try {
+      await client.query("BEGIN");
+      const uploadResult = await client.query(
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+        [req.user.id, req.user.tenant_id, originalName, file.filename, file.mimetype, file.size, file.scanStatus],
+      );
+      const result = await client.query(
+        `INSERT INTO content_intake_items
+           (id,tenant_id,created_by,upload_id,board,grade,subject,chapter_edition,license_reference)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         RETURNING id,board,grade,subject,chapter_edition,license_reference,status,created_at`,
+        [crypto.randomUUID(), req.user.tenant_id, req.user.id, uploadResult.rows[0].id,
+          board, grade, subject, chapterEdition, licenseReference],
+      );
+      item = result.rows[0];
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      await fs.promises.rm(file.path, { force: true });
+      throw error;
+    } finally {
+      client.release();
+    }
+    await audit(req, "content.intake.create", "content_intake_item", item.id, { scanStatus: file.scanStatus });
+    broadcast({ type: "content-intake-updated", tenantId: req.user.tenant_id });
+    res.status(201).json({ item, message: "Upload scanned clean and queued for human rights and quality review. It is not published." });
+  },
+);
+
+app.post("/api/content-intake/:itemId/review", authenticate, requireRole("content", "admin", "system"), async (req, res) => {
+  if (!isUuid(req.params.itemId)) return res.status(400).json({ error: "A valid content intake ID is required." });
+  const decision = String(req.body.decision || "");
+  const reviewerNote = String(req.body.reviewerNote || "").trim();
+  const statuses = {
+    approve: "approved",
+    reject: "rejected",
+    revision: "revision_requested",
+  };
+  if (!statuses[decision] || reviewerNote.length > 1000) {
+    return res.status(400).json({ error: "Choose approve, reject, or request revision and keep the note under 1,000 characters." });
+  }
+  if (decision === "approve") {
+    const owner = await pool.query(
+      "SELECT created_by FROM content_intake_items WHERE id=$1 AND tenant_id=$2 AND status='pending_review'",
+      [req.params.itemId, req.user.tenant_id],
+    );
+    if (!owner.rowCount) return res.status(404).json({ error: "Pending content intake item not found in this tenant." });
+    if (owner.rows[0].created_by === req.user.id) {
+      return res.status(409).json({ error: "A different authorized reviewer must approve this content." });
+    }
+  }
+  const result = await pool.query(
+    `UPDATE content_intake_items
+     SET status=$1,reviewer_id=$2,reviewer_note=$3,reviewed_at=NOW(),updated_at=NOW()
+     WHERE id=$4 AND tenant_id=$5 AND status='pending_review'
+     RETURNING id,status,reviewer_note,updated_at`,
+    [statuses[decision], req.user.id, reviewerNote, req.params.itemId, req.user.tenant_id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Pending content intake item not found in this tenant." });
+  await audit(req, "content.intake.review", "content_intake_item", req.params.itemId, { status: statuses[decision] });
+  broadcast({ type: "content-intake-updated", tenantId: req.user.tenant_id });
+  res.json({ item: result.rows[0], message: "Review decision saved. Approval does not publish or license content automatically." });
 });
 
 app.get("/uploads/:filename", authenticate, async (req, res, next) => {
   const filename = String(req.params.filename || "");
   if (!/^[a-f0-9]{32}$/i.test(filename)) return res.status(404).json({ error: "File not found." });
   const result = await pool.query(
-    `SELECT stored_name FROM uploads
-     WHERE stored_name=$1 AND tenant_id=$2
-       AND (user_id=$3 OR $4 IN ('admin','system','content','finance'))`,
+    `SELECT uploads.stored_name FROM uploads
+     WHERE uploads.stored_name=$1 AND uploads.tenant_id=$2 AND uploads.scan_status='clean'
+       AND NOT EXISTS (
+         SELECT 1 FROM admin_applications a
+         WHERE uploads.id IN (
+           a.profile_photo_upload_id,a.identity_document_upload_id,a.authorization_document_upload_id
+         )
+       )
+       AND (uploads.user_id=$3 OR $4 IN ('admin','system','content','finance'))`,
     [filename, req.user.tenant_id, req.user.id, req.user.role],
   );
   if (!result.rowCount) return res.status(404).json({ error: "File not found." });
@@ -6349,22 +10312,150 @@ app.get("/api/audit", authenticate, requireRole("admin", "system"), async (req, 
 });
 
 app.get("/api/analytics/summary", authenticate, async (req, res) => {
-  const evidence = await pool.query(
-    "SELECT COALESCE(AVG(score),0) avg_score,COUNT(*) evidence_count,COALESCE(SUM(time_minutes),0) total_minutes FROM learning_evidence WHERE user_id=$1 AND verification_status='teacher_reviewed'",
-    [req.user.id],
-  );
-  const attempts = await pool.query(
-    "SELECT COALESCE(AVG(score),0) avg_exam_score,COUNT(*) exam_count FROM exam_attempts WHERE user_id=$1",
-    [req.user.id],
-  );
+  if (["admin", "system"].includes(req.user.role)) {
+    const [users, evidence, attempts, schoolwork, files, learning, courseAttempts, content] = await Promise.all([
+      pool.query("SELECT COUNT(*)::int count FROM users WHERE tenant_id=$1", [req.user.tenant_id]),
+      pool.query(
+        `SELECT COUNT(*)::int count,COALESCE(AVG(e.score),0) average,
+                COALESCE(SUM(e.time_minutes),0)::int minutes
+         FROM learning_evidence e JOIN users u ON u.id=e.user_id
+         WHERE u.tenant_id=$1 AND e.verification_status='teacher_reviewed'`,
+        [req.user.tenant_id],
+      ),
+      pool.query(
+        `SELECT COUNT(*)::int count,COALESCE(AVG(a.score),0) average
+         FROM exam_attempts a JOIN users u ON u.id=a.user_id WHERE u.tenant_id=$1`,
+        [req.user.tenant_id],
+      ),
+      pool.query(
+        `SELECT COUNT(DISTINCT i.id)::int items,COUNT(s.id)::int submissions
+         FROM schoolwork_items i
+         LEFT JOIN schoolwork_submissions s ON s.item_id=i.id
+         WHERE i.tenant_id=$1`,
+        [req.user.tenant_id],
+      ),
+      pool.query(
+        `SELECT COUNT(*)::int total,
+                COUNT(*) FILTER (WHERE scan_status='clean')::int clean
+         FROM uploads f WHERE f.tenant_id=$1
+           AND NOT EXISTS (
+             SELECT 1 FROM admin_applications a
+             WHERE f.id IN (
+               a.profile_photo_upload_id,a.identity_document_upload_id,a.authorization_document_upload_id
+             )
+           )`,
+        [req.user.tenant_id],
+      ),
+      pool.query(
+        `SELECT COUNT(DISTINCT e.learner_id)::int learners,
+                COUNT(DISTINCT e.course_id)::int courses,
+                COUNT(p.lesson_id) FILTER (WHERE p.status='completed')::int completed_lessons
+         FROM learning_enrollments e
+         LEFT JOIN learning_lesson_progress p ON p.learner_id=e.learner_id
+           AND p.lesson_id IN (SELECT id FROM learning_lessons WHERE course_id=e.course_id)
+         WHERE e.tenant_id=$1 AND e.status='active'`,
+        [req.user.tenant_id],
+      ),
+      pool.query(
+        `SELECT COUNT(*)::int attempts,
+                COUNT(*) FILTER (WHERE a.status='teacher_reviewed')::int reviewed
+         FROM learning_assessment_attempts a
+         WHERE a.tenant_id=$1`,
+        [req.user.tenant_id],
+      ),
+      pool.query(
+        `SELECT COUNT(*)::int total,
+                COUNT(*) FILTER (WHERE status='pending_review')::int pending
+         FROM content_intake_items WHERE tenant_id=$1`,
+        [req.user.tenant_id],
+      ),
+    ]);
+    return res.json({
+      scope: "tenant-aggregate",
+      learnerAndStaffAccounts: users.rows[0].count,
+      evidenceCount: evidence.rows[0].count,
+      practiceAverage: Math.round(Number(evidence.rows[0].average)),
+      practiceMinutes: evidence.rows[0].minutes,
+      examCount: attempts.rows[0].count,
+      examAverage: Math.round(Number(attempts.rows[0].average)),
+      schoolworkItems: schoolwork.rows[0].items,
+      schoolworkSubmissions: schoolwork.rows[0].submissions,
+      uploadedFiles: files.rows[0].total,
+      malwareScannedFiles: files.rows[0].clean,
+      enrolledLearners: learning.rows[0].learners,
+      activeLearningCourses: learning.rows[0].courses,
+      completedCourseLessons: learning.rows[0].completed_lessons,
+      courseAssessmentAttempts: courseAttempts.rows[0].attempts,
+      teacherReviewedCourseAttempts: courseAttempts.rows[0].reviewed,
+      contentIntakeItems: content.rows[0].total,
+      contentAwaitingReview: content.rows[0].pending,
+      notice: "Tenant-level aggregates from recorded database rows only. They are not predictions, official grades, attendance analytics, or validated research metrics.",
+    });
+  }
+  const [evidence, attempts, learning, learningAttempts] = await Promise.all([
+    pool.query(
+      "SELECT COALESCE(AVG(score),0) avg_score,COUNT(*) evidence_count,COALESCE(SUM(time_minutes),0)::int total_minutes FROM learning_evidence WHERE user_id=$1 AND verification_status='teacher_reviewed'",
+      [req.user.id],
+    ),
+    pool.query(
+      "SELECT COALESCE(AVG(score),0) avg_exam_score,COUNT(*) exam_count FROM exam_attempts WHERE user_id=$1",
+      [req.user.id],
+    ),
+    pool.query(
+      `SELECT COUNT(DISTINCT e.course_id)::int courses,
+              COUNT(p.lesson_id) FILTER (WHERE p.status='completed')::int completed_lessons
+       FROM learning_enrollments e
+       JOIN learning_courses c ON c.id=e.course_id AND c.tenant_id=e.tenant_id
+       LEFT JOIN learning_lesson_progress p ON p.learner_id=e.learner_id
+         AND p.lesson_id IN (SELECT id FROM learning_lessons WHERE course_id=e.course_id)
+       WHERE e.tenant_id=$2 AND e.status='active' AND (
+         e.learner_id=$1
+         OR ($3='parent' AND EXISTS (
+           SELECT 1 FROM family_links f WHERE f.tenant_id=$2 AND f.guardian_id=$1
+             AND f.learner_id=e.learner_id AND f.revoked_at IS NULL
+         ))
+         OR ($3 IN ('teacher','tutor') AND (
+           c.created_by=$1 OR EXISTS (
+             SELECT 1 FROM learning_course_staff s WHERE s.course_id=c.id AND s.staff_user_id=$1
+           )
+         ))
+       )`,
+      [req.user.id, req.user.tenant_id, req.user.role],
+    ),
+    pool.query(
+      `SELECT COUNT(*)::int attempts,
+              COUNT(*) FILTER (WHERE a.status='teacher_reviewed')::int reviewed
+       FROM learning_assessment_attempts a
+       JOIN learning_assessments s ON s.id=a.assessment_id AND s.tenant_id=a.tenant_id
+       JOIN learning_courses c ON c.id=s.course_id AND c.tenant_id=s.tenant_id
+       WHERE a.tenant_id=$2 AND (
+         a.learner_id=$1
+         OR ($3='parent' AND EXISTS (
+           SELECT 1 FROM family_links f WHERE f.tenant_id=$2 AND f.guardian_id=$1
+             AND f.learner_id=a.learner_id AND f.revoked_at IS NULL
+         ))
+         OR ($3 IN ('teacher','tutor') AND (
+           c.created_by=$1 OR EXISTS (
+             SELECT 1 FROM learning_course_staff staff WHERE staff.course_id=c.id AND staff.staff_user_id=$1
+           )
+         ))
+       )`,
+      [req.user.id, req.user.tenant_id, req.user.role],
+    ),
+  ]);
   const avgScore = Number(evidence.rows[0].avg_score);
   const examScore = Number(attempts.rows[0].avg_exam_score);
   res.json({
+    scope: "account",
     evidenceCount: Number(evidence.rows[0].evidence_count),
     examCount: Number(attempts.rows[0].exam_count),
     practiceAverage: Math.round(avgScore),
     examAverage: Math.round(examScore),
     practiceMinutes: Number(evidence.rows[0].total_minutes),
+    enrolledLearningCourses: learning.rows[0].courses,
+    completedCourseLessons: learning.rows[0].completed_lessons,
+    courseAssessmentAttempts: learningAttempts.rows[0].attempts,
+    teacherReviewedCourseAttempts: learningAttempts.rows[0].reviewed,
     notice: "Local aggregate summary. It is not a validated academic or predictive model.",
   });
 });
@@ -6393,7 +10484,17 @@ app.get("/api/backup", authenticate, requireRole("admin", "system"), async (req,
     pool.query("SELECT * FROM invoices WHERE tenant_id=$1", [req.user.tenant_id]),
     pool.query("SELECT r.* FROM refund_requests r JOIN invoices i ON i.id=r.invoice_id WHERE i.tenant_id=$1", [req.user.tenant_id]),
     pool.query("SELECT id,name,email,role,tenant_id,created_at FROM users WHERE tenant_id=$1", [req.user.tenant_id]),
-    pool.query("SELECT * FROM uploads WHERE tenant_id=$1", [req.user.tenant_id]),
+    pool.query(
+      `SELECT f.* FROM uploads f
+       WHERE f.tenant_id=$1
+         AND NOT EXISTS (
+           SELECT 1 FROM admin_applications a
+           WHERE f.id IN (
+             a.profile_photo_upload_id,a.identity_document_upload_id,a.authorization_document_upload_id
+           )
+         )`,
+      [req.user.tenant_id],
+    ),
   ]);
   res.json({
     format: "edupilot-local-postgres-backup",
@@ -6407,6 +10508,25 @@ app.get("/api/backup", authenticate, requireRole("admin", "system"), async (req,
     users: users.rows,
     uploads: uploads.rows,
   });
+});
+
+app.get("/api/database-backups", authenticate, requireRole("admin", "system"), async (req, res) => {
+  res.json({
+    backups: listBackups(),
+    retentionDays: Number(process.env.BACKUP_RETENTION_DAYS || 30),
+    encryptionConfigured: /^[0-9a-f]{64}$/i.test(String(process.env.BACKUP_ENCRYPTION_KEY || "")),
+    restoreAvailableInUi: false,
+  });
+});
+
+app.post("/api/database-backups/:filename/verify", authenticate, requireRole("admin", "system"), async (req, res) => {
+  try {
+    const result = await verifyBackup(req.params.filename);
+    res.json(result);
+  } catch (error) {
+    console.error("Database backup verification failed.", error);
+    res.status(422).json({ error: `Backup verification failed: ${error.message}` });
+  }
 });
 
 app.post("/api/payments/provider-event", async (req, res) => {
@@ -6429,8 +10549,11 @@ app.post("/api/payments/provider-event", async (req, res) => {
   if (!eventId || !invoiceRef || !["paid","refunded","cancelled","void"].includes(status)) {
     return res.status(400).json({ error: "Valid eventId, invoiceRef, and status are required." });
   }
-  const invoice = await pool.query("SELECT id,tenant_id FROM invoices WHERE invoice_ref=$1", [invoiceRef]);
+  const invoice = await pool.query("SELECT id,tenant_id,plan_code FROM invoices WHERE invoice_ref=$1", [invoiceRef]);
   if (!invoice.rowCount) return res.status(404).json({ error: "Invoice not found." });
+  if (invoice.rows[0].plan_code) {
+    return res.status(409).json({ error: "Plan invoices use manual JazzCash verification; submit the transfer reference for Finance review." });
+  }
   const providerStatus = status === "paid" ? "paid_manual" : status === "refunded" ? "refunded" : status;
   const client = await pool.connect();
   try {
@@ -6453,22 +10576,49 @@ app.post("/api/payments/provider-event", async (req, res) => {
   res.json({ processed: true, invoiceRef, status: providerStatus });
 });
 
-app.post("/api/notifications/send", authenticate, async (req, res) => {
+app.post("/api/notifications/send", authenticate, notificationSendLimiter, async (req, res) => {
   const channel = String(req.body.channel || "inapp");
   const title = String(req.body.title || "").trim();
   const body = String(req.body.body || "").trim();
-  if (!title || !body) return res.status(400).json({ error: "Title and body are required." });
+  if (!["inapp", "email", "sms"].includes(channel)
+      || !title || title.length > 120 || !body || body.length > 500) {
+    return res.status(400).json({ error: "Choose an in-app, email, or SMS channel and provide a title (up to 120 characters) and message (up to 500 characters)." });
+  }
+  if (channel === "sms" && (!req.user.phone_e164 || !req.user.phone_verified_at)) {
+    return res.status(409).json({ error: "Verify a phone number on your account before sending an SMS notification." });
+  }
   const notification = await pool.query(
     "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
     [req.user.id, title, body],
   );
   let delivery = { provider: "inapp", status: "delivered" };
-  if (channel === "email") delivery = await providers.email.send(req.user.email, title, body);
+  let deliveryError = null;
+  try {
+    if (channel === "email") {
+      if (isProduction && !process.env.SMTP_HOST) {
+        throw new Error("Email delivery is unavailable. Configure SMTP for this server.");
+      }
+      delivery = await providers.email.send(req.user.email, title, body);
+    } else if (channel === "sms") {
+      delivery = await sendNotificationSms(req.user.phone_e164, `${title}: ${body}`);
+    }
+  } catch (error) {
+    delivery = { provider: channel === "email" ? "smtp" : "sms-api", status: "failed" };
+    deliveryError = error;
+    console.error(`[notification-delivery] ${channel} delivery failed for user ${req.user.id}: ${error.message}`);
+  }
   await pool.query(
     "INSERT INTO notification_deliveries(notification_id,channel,status,provider_reference) VALUES ($1,$2,$3,$4)",
-    [notification.rows[0].id, channel, delivery.status, delivery.provider || ""],
+    [notification.rows[0].id, channel, delivery.status, delivery.messageId || delivery.provider || ""],
   );
   broadcast({ type: "notification", userId: req.user.id, notification: notification.rows[0] });
+  if (deliveryError) {
+    return res.status(503).json({
+      error: `${deliveryError.message} The message remains available in your in-app notification inbox.`,
+      notification: notification.rows[0],
+      delivery,
+    });
+  }
   res.status(201).json({ notification: notification.rows[0], delivery });
 });
 
@@ -6565,6 +10715,11 @@ wss.on("connection", (socket, request) => {
         const classId = String(message.classId || "");
         if (!isRealtimeLiveUser(user) || !isUuid(classId)) {
           socket.send(JSON.stringify({ type: "live-class-error", classId, message: "This account cannot join that live class." }));
+          return;
+        }
+        if (["parent", "student"].includes(user.role)
+          && !await accountHasPlanEntitlement(user, "live-learning")) {
+          socket.send(JSON.stringify({ type: "live-class-error", classId, message: "An active Live Learning plan is required to join classes." }));
           return;
         }
         if (session.liveRooms.has(classId)) return;

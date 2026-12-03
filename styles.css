@@ -194,6 +194,11 @@ textarea:focus-visible {
   font-size: 12px;
 }
 
+.student-cosmetic-avatar-frame {
+  border: 2px solid #f1c75b;
+  box-shadow: 0 0 0 2px #fff, 0 0 0 4px #d89c25;
+}
+
 .learner-info {
   display: grid;
   min-width: 0;
@@ -598,6 +603,12 @@ textarea:focus-visible {
   background:
     radial-gradient(ellipse at 92% 8%, rgb(168 217 229 / 28%), transparent 34%),
     linear-gradient(135deg, #e8f0fc 0%, #edf2fb 54%, #f0eafa 100%);
+}
+
+.student-cosmetic-study-theme .main-area {
+  background:
+    radial-gradient(ellipse at 92% 8%, rgb(120 202 220 / 28%), transparent 34%),
+    linear-gradient(135deg, #e4f5f8 0%, #eaf5fa 54%, #eef4fa 100%);
 }
 
 .topbar {
@@ -6222,6 +6233,60 @@ button.support-option {
   font-size: 8px;
 }
 
+.family-planner-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 16px;
+}
+
+.family-planner-grid > .panel {
+  min-width: 0;
+}
+
+.family-planner-days {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.family-planner-days legend {
+  margin-bottom: 8px;
+  color: #64748b;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.family-planner-days label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: #64748b;
+  font-size: 10px;
+}
+
+.family-planner-record-actions {
+  display: flex;
+  flex: 0 0 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-left: 36px;
+}
+
+.family-planner-record-actions .secondary-button {
+  min-height: 27px;
+  padding: 0 8px;
+  font-size: 9px;
+}
+
+.family-planner-grid .spec-record {
+  flex-wrap: wrap;
+}
+
 .spec-context .context-detail {
   gap: 6px;
 }
@@ -8407,6 +8472,10 @@ body.demo-reduced-motion *::after {
   .homeops-two-column {
     grid-template-columns: 1fr;
   }
+
+  .family-planner-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 560px) {
@@ -8543,11 +8612,46 @@ body.demo-reduced-motion *::after {
   margin-top: 23px;
 }
 
-.public-feature-grid {
+.public-feature-grid,
+.public-plan-grid {
   display: grid;
   gap: 14px;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   margin: 0 auto;
+}
+
+.public-plan-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.public-plan-price {
+  margin-top: 16px !important;
+  color: var(--navy) !important;
+  font-size: 24px !important;
+  font-weight: 800;
+}
+
+.public-plan-price span {
+  color: #66778d;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.public-plan-card > button {
+  margin-top: auto;
+}
+
+.public-payment-instructions {
+  max-width: 760px;
+  margin: 14px auto 0;
+  white-space: pre-line;
+}
+
+.invoice-reference-form {
+  flex-basis: 100%;
+  margin-top: 12px;
 }
 
 .public-curriculum-list {
