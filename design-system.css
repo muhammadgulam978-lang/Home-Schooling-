@@ -1,0 +1,334 @@
+/*
+ * EduPilot enhanced homeschooling design system.
+ * Proposed visual specifications; this file is intentionally not wired into
+ * the current pages yet. Integrate tokens and components in a later pass.
+ */
+
+:root {
+  /* Brand */
+  --ds-brand-navy: #102746;
+  --ds-brand-blue: #2463eb;
+  --ds-brand-blue-hover: #174fc7;
+  --ds-brand-teal: #36c6bc;
+  --ds-brand-gold: #f2b544;
+  --ds-brand-navy-surface: #17395f;
+
+  /* Surfaces and text */
+  --ds-background: #eaf2fc;
+  --ds-surface: #ffffff;
+  --ds-surface-soft: #f4f8fe;
+  --ds-text-primary: #102746;
+  --ds-text-secondary: #627895;
+  --ds-text-muted: #8a9bb2;
+  --ds-border: #d8e3f1;
+
+  /* Status */
+  --ds-success: #16a085;
+  --ds-warning: #f2b544;
+  --ds-error: #dc4c64;
+
+  /* Typography */
+  --ds-font-family: "Inter", "Manrope", sans-serif;
+  --ds-font-size-hero: 64px;
+  --ds-font-size-page-heading: 48px;
+  --ds-font-size-section-heading: 32px;
+  --ds-font-size-card-heading: 22px;
+  --ds-font-size-body: 16px;
+  --ds-font-size-small: 14px;
+  --ds-font-size-navigation: 15px;
+  --ds-font-size-button: 15px;
+  --ds-font-size-label: 12px;
+  --ds-font-weight-regular: 400;
+  --ds-font-weight-medium: 550;
+  --ds-font-weight-semibold: 600;
+  --ds-font-weight-bold: 700;
+  --ds-line-height-body: 1.5;
+  --ds-line-height-hero: 1.1;
+  --ds-paragraph-max-width: 600px;
+
+  /* Layout and spacing */
+  --ds-container-width: 1320px;
+  --ds-navbar-height: 72px;
+  --ds-navbar-logo-size: 48px;
+  --ds-gutter-desktop: 32px;
+  --ds-gutter-mobile: 20px;
+  --ds-space-2xs: 4px;
+  --ds-space-xs: 8px;
+  --ds-space-sm: 12px;
+  --ds-space-md: 16px;
+  --ds-space-lg: 24px;
+  --ds-space-xl: 32px;
+  --ds-space-2xl: 48px;
+  --ds-space-3xl: 64px;
+  --ds-section-space: 96px;
+
+  /* Shape, elevation, and motion */
+  --ds-radius-sm: 8px;
+  --ds-radius-button: 12px;
+  --ds-radius-icon: 14px;
+  --ds-radius-card: 18px;
+  --ds-radius-panel: 24px;
+  --ds-card-padding: 24px;
+  --ds-course-card-min-width: 260px;
+  --ds-course-card-max-width: 340px;
+  --ds-course-icon-size: 56px;
+  --ds-course-button-height: 44px;
+  --ds-input-height: 50px;
+  --ds-shadow-sm: 0 2px 8px rgb(16 39 70 / 4%);
+  --ds-shadow-card: 0 8px 24px rgb(16 39 70 / 6%);
+  --ds-shadow-lg: 0 16px 40px rgb(16 39 70 / 12%);
+  --ds-shadow-button: 0 5px 14px rgb(36 99 235 / 18%);
+  --ds-transition: 180ms ease;
+  --ds-hero-gradient: linear-gradient(135deg, #102746 0%, #17395f 65%, #075b83 100%);
+
+  /* Restrained course subject accents */
+  --ds-subject-math: #16a085;
+  --ds-subject-science: #8054d6;
+  --ds-subject-english: #f2b544;
+  --ds-subject-coding: #2463eb;
+  --ds-subject-social-studies: #38a169;
+}
+
+/* Shared, opt-in foundation classes for future integration. */
+.ds-body {
+  background: var(--ds-background);
+  color: var(--ds-text-primary);
+  font-family: var(--ds-font-family);
+  font-size: var(--ds-font-size-body);
+  line-height: var(--ds-line-height-body);
+}
+
+.ds-container {
+  width: min(calc(100% - var(--ds-gutter-desktop) * 2), var(--ds-container-width));
+  margin-inline: auto;
+}
+
+.ds-readable-copy {
+  max-width: var(--ds-paragraph-max-width);
+}
+
+.ds-site-nav {
+  position: sticky;
+  z-index: 10;
+  top: 0;
+  display: flex;
+  min-height: var(--ds-navbar-height);
+  align-items: center;
+  border-bottom: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+  color: var(--ds-text-primary);
+}
+
+.ds-site-nav a {
+  font-size: var(--ds-font-size-navigation);
+}
+
+.ds-site-nav a[aria-current="page"] {
+  color: var(--ds-brand-blue);
+}
+
+.ds-hero {
+  background: var(--ds-hero-gradient);
+  color: var(--ds-surface);
+}
+
+.ds-hero h1 {
+  font-size: var(--ds-font-size-hero);
+  line-height: var(--ds-line-height-hero);
+}
+
+.ds-page-heading {
+  font-size: var(--ds-font-size-page-heading);
+}
+
+.ds-section-heading {
+  font-size: var(--ds-font-size-section-heading);
+}
+
+.ds-card-heading {
+  font-size: var(--ds-font-size-card-heading);
+}
+
+.ds-card {
+  padding: var(--ds-card-padding);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-card);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-card);
+  transition: box-shadow var(--ds-transition), transform var(--ds-transition);
+}
+
+.ds-card:hover {
+  transform: translateY(-3px);
+  box-shadow: var(--ds-shadow-lg);
+}
+
+.ds-button {
+  display: inline-flex;
+  min-height: 48px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 24px;
+  border: 1px solid transparent;
+  border-radius: var(--ds-radius-button);
+  font: 600 var(--ds-font-size-button) / 1.2 var(--ds-font-family);
+  text-decoration: none;
+  transition: background var(--ds-transition), box-shadow var(--ds-transition), transform var(--ds-transition);
+}
+
+.ds-button-primary {
+  background: var(--ds-brand-blue);
+  color: var(--ds-surface);
+  box-shadow: var(--ds-shadow-button);
+}
+
+.ds-button-primary:hover {
+  transform: translateY(-1px);
+  background: var(--ds-brand-blue-hover);
+}
+
+.ds-button-secondary {
+  border-color: var(--ds-border);
+  background: var(--ds-surface);
+  color: var(--ds-text-primary);
+}
+
+.ds-button-outline {
+  border-color: currentColor;
+  background: transparent;
+}
+
+.ds-button-ghost {
+  background: transparent;
+  color: var(--ds-text-primary);
+}
+
+.ds-button-danger {
+  background: var(--ds-error);
+  color: var(--ds-surface);
+}
+
+.ds-input {
+  width: 100%;
+  min-height: var(--ds-input-height);
+  padding: 12px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface);
+  color: var(--ds-text-primary);
+  font: inherit;
+}
+
+.ds-input::placeholder {
+  color: var(--ds-text-muted);
+}
+
+.ds-input:focus-visible {
+  border-color: var(--ds-brand-blue);
+  outline: 3px solid rgb(36 99 235 / 12%);
+}
+
+.ds-label {
+  color: var(--ds-text-primary);
+  font-size: var(--ds-font-size-label);
+  font-weight: 600;
+}
+
+.ds-course-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--ds-course-card-min-width)), 1fr));
+  gap: var(--ds-space-lg);
+}
+
+.ds-course-card {
+  width: min(100%, var(--ds-course-card-max-width));
+  padding: 22px;
+}
+
+.ds-course-icon {
+  display: grid;
+  width: var(--ds-course-icon-size);
+  height: var(--ds-course-icon-size);
+  place-items: center;
+  border-radius: var(--ds-radius-icon);
+}
+
+.ds-course-button {
+  min-height: var(--ds-course-button-height);
+}
+
+.ds-grade-badge,
+.ds-subject-tag {
+  border-radius: 999px;
+  background: var(--ds-surface-soft);
+  color: var(--ds-brand-blue);
+}
+
+.ds-grade-badge {
+  padding: 4px 10px;
+}
+
+.ds-subject-tag {
+  padding: 3px 8px;
+  font-size: var(--ds-font-size-label);
+}
+
+@media (min-width: 768px) {
+  .ds-two-column-layout {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 767px) {
+  :root {
+    --ds-font-size-hero: 38px;
+    --ds-font-size-page-heading: 32px;
+    --ds-font-size-section-heading: 26px;
+    --ds-font-size-card-heading: 20px;
+    --ds-font-size-body: 15px;
+    --ds-font-size-small: 13px;
+    --ds-font-size-navigation: 16px;
+    --ds-font-size-button: 14px;
+    --ds-gutter-desktop: var(--ds-gutter-mobile);
+    --ds-section-space: 64px;
+  }
+
+  .ds-container {
+    width: calc(100% - var(--ds-gutter-mobile) * 2);
+  }
+
+  .ds-card {
+    padding: 20px;
+  }
+
+  .ds-course-card {
+    padding: 20px;
+  }
+
+  .ds-button {
+    width: 100%;
+  }
+
+  .ds-one-column-mobile {
+    grid-template-columns: 1fr;
+  }
+}
+
+/*
+ * Visual guidance for future page work:
+ * Public pages use the shared nav, marketing hero, alternating white/pale-blue
+ * sections, and a 600px maximum paragraph width. Programs use centered headings,
+ * search/grade/subject filters, and 260-340px course cards with restrained
+ * subject accents (math teal, science purple, English gold, coding blue, social
+ * studies green). Parent/admin areas stay calm and data-focused; student areas
+ * may use brighter, gamified details; teacher areas prioritize efficient tasks.
+ * Keep the shared brand, type, spacing, and component language across all roles.
+ * The homepage flow is hero, benefits/trust, programs, how it works, curriculum,
+ * parent preview, student achievements, testimonials, plans, FAQ, and footer.
+ * At 768-1023px, use two-column grids; from 1024px use full desktop layouts,
+ * capped at 1320px. At 320-767px, stack hero content, simplify navigation,
+ * use single-column catalogs, and collapse filters into a drawer.
+ * Use learning illustrations and restrained decorative stars/curves only where
+ * they support the content; do not make decorations compete with the interface.
+ */

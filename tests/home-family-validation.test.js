@@ -20,6 +20,25 @@ test("validates optional academic-plan hours and required plan fields", () => {
   assert.equal(normalizeHomeFamilyDetails("academic_plan", { ...plan, extra: "unexpected" }), null);
 });
 
+test("validates custom curriculum booklists and HTTPS syllabus sources", () => {
+  const plan = {
+    academicYear: "2026-27",
+    semester: "Full year",
+    curriculum: "Custom school pathway",
+    board: "Local school",
+    schoolName: "Example school",
+    grade: "5",
+    subjects: "Mathematics\nEnglish",
+    books: "Maths book · publisher · edition",
+    syllabusUrl: "https://school.example/syllabus.pdf",
+    sourceLabel: "School booklist",
+    annualGoal: "Complete the year plan",
+  };
+  assert.deepEqual(normalizeHomeFamilyDetails("academic_plan", plan), plan);
+  assert.equal(normalizeHomeFamilyDetails("academic_plan", { ...plan, syllabusUrl: "http://school.example/syllabus.pdf" }), null);
+  assert.equal(normalizeHomeFamilyDetails("academic_plan", { ...plan, books: "x".repeat(3001) }), null);
+});
+
 test("validates family submission details and calendar dates", () => {
   assert.deepEqual(
     normalizeHomeFamilyDetails("profile", { grade: "5", curriculum: "Local", note: "  Learns by doing  " }),

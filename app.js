@@ -404,10 +404,24 @@ function connectRealtime() {
           }
           return;
         }
+        if (message.type === "student-reward-redemption-updated"
+            && Number(message.userId) === Number(currentApiUserId())
+            && currentApiUser()?.role === "parent"
+            && learningRoute === "parent-monitoring") {
+          familyPlannerState.loadedAt = 0;
+          void loadFamilyPlannerPage("parent-monitoring", true);
+          return;
+        }
         if (message.type === "content-intake-updated"
             && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)
             && ["content-ingestion", "content-approval"].includes(learningRoute)) {
           void renderContentIntakePage(learningRoute);
+          return;
+        }
+        if (message.type === "academy-curriculum-catalog-updated"
+            && Number(message.tenantId) === Number(currentApiUser()?.tenant_id)) {
+          if (learningRoute === "curriculum-catalog") void renderAcademyOperationsPage(learningRoute);
+          if (learningRoute === "academic-year") void renderFamilyCollaborationPage(learningRoute);
           return;
         }
         if (["learning-progress-updated", "learning-attempt-updated"].includes(message.type)
@@ -450,9 +464,13 @@ function connectRealtime() {
           void renderAccountServicePage("support");
           return;
         }
+        const familySetupFlowActive = document.querySelector(
+          'form[data-form="family-link"] button[type="submit"]:disabled, form[data-form="family-account-email-verify"], form[data-form="family-account-email-verified"]',
+        );
         if (message.type === "family-link-updated"
             && Number(message.userId) === Number(currentApiUserId())
-            && learningRoute === "family-setup") {
+            && learningRoute === "family-setup"
+            && !familySetupFlowActive) {
           void renderAccountServicePage("family-setup");
           return;
         }
@@ -2083,26 +2101,7 @@ function getStudentLevel(xp) {
 }
 
 function getStudentChallenges() {
-  const snapshot = studentRewardSnapshot;
-  const progress = snapshot?.challengeProgress ?? {};
-  const claimed = new Set(snapshot?.completedChallenges ?? []);
-  const rewardFor = (ruleKey) => {
-    const rule = snapshot?.policy?.rules?.[ruleKey] ?? { xp: 0, coins: 0 };
-    return { xp: Number(rule.xp), coins: Number(rule.coins), ruleKey };
-  };
-  const definitions = [
-    { id: "lesson-step", cadence: "DAILY", title: "Complete a course lesson", detail: "Finish a published lesson in an enrolled course.", target: 1, unit: "lesson", deadline: "Today", route: "courses", ruleKey: "dailyChallenge" },
-    { id: "practice-set", cadence: "DAILY", title: "Complete a practice assessment", detail: "Submit a published practice assessment.", target: 1, unit: "assessment", deadline: "Today", route: "courses", ruleKey: "dailyChallenge" },
-    { id: "study-week", cadence: "WEEKLY", title: "Complete three course lessons", detail: "Finish three published lessons across your enrolled courses.", target: 3, unit: "lessons", deadline: "This week", route: "courses", ruleKey: "weeklyChallenge" },
-    { id: "math-accuracy", cadence: "WEEKLY", title: "Reach 80% practice accuracy", detail: "Score at least 80% on a published practice assessment.", target: 80, unit: "%", deadline: "This week", route: "courses", ruleKey: "skillChallenge" },
-    { id: "learning-streak", cadence: "MONTHLY", title: "Learn on seven consecutive days", detail: "Complete a published course lesson on seven consecutive days.", target: 7, unit: "days", deadline: "This month", route: "courses", ruleKey: "learningStreak7" },
-  ];
-  return definitions.map((challenge) => ({
-    ...challenge,
-    progress: Math.max(0, Number(progress[challenge.id]?.count) || 0),
-    completed: claimed.has(challenge.id),
-    ...rewardFor(challenge.ruleKey),
-  }));
+  return studentRewardSnapshot?.challenges ?? [];
 }
 
 function getDemoRecommendation(state) {
@@ -2182,9 +2181,17 @@ function getStudentBadges() {
   const claimed = new Set(studentRewardSnapshot?.lifetimeClaimedChallenges ?? []);
   const streak = Number(studentRewardSnapshot?.challengeProgress?.["learning-streak"]?.count ?? 0);
   return [
-    { title: "First course lesson", detail: "Complete a published lesson in an enrolled course.", earned: Number(metrics.lessonCompletions) > 0 },
-    { title: "Practice submitted", detail: "Submit a published practice assessment.", earned: Number(metrics.practiceCompletions) > 0 },
-    { title: "Challenge collector", detail: "Claim three challenge rewards earned from recorded activity.", earned: claimed.size >= 3 },
+    { title: "First lesson", detail: "Complete a published lesson in an enrolled course.", earned: Number(metrics.lessonCompletions) >= 1 },
+    { title: "Lesson learner", detail: "Complete 10 published course lessons.", earned: Number(metrics.lessonCompletions) >= 10 },
+    { title: "Lesson scholar", detail: "Complete 50 published course lessons.", earned: Number(metrics.lessonCompletions) >= 50 },
+    { title: "Practice starter", detail: "Submit a published practice assessment.", earned: Number(metrics.practiceCompletions) >= 1 },
+    { title: "Practice regular", detail: "Submit 10 published practice assessments.", earned: Number(metrics.practiceCompletions) >= 10 },
+    { title: "Practice expert", detail: "Submit 25 published practice assessments.", earned: Number(metrics.practiceCompletions) >= 25 },
+    { title: "Reviewed assignment", detail: "Receive an educator grade on an assignment.", earned: Number(metrics.reviewedAssignments) >= 1 },
+    { title: "Assignment finisher", detail: "Receive educator grades on 10 assignments.", earned: Number(metrics.reviewedAssignments) >= 10 },
+    { title: "Reviewed project", detail: "Have a project or competition entry finalized by an assigned educator.", earned: Number(metrics.reviewedFamilyActivities) >= 1 },
+    { title: "Challenge collector", detail: "Claim five distinct challenge rewards earned through recorded activity.", earned: claimed.size >= 5 },
+    { title: "Perfect practice", detail: "Earn 100% on a server-scored practice assessment.", earned: Number(metrics.perfectPractices) >= 1 },
     { title: "Learning streak", detail: "Complete lessons on seven consecutive days this month.", earned: streak >= 7 || claimed.has("learning-streak") },
   ];
 }
@@ -2210,11 +2217,12 @@ function getStudentLeaderboard(state) {
 function renderStudentRewardsPanel(state, compact = false) {
   const xp = Number(studentRewardSnapshot?.xp ?? 0);
   const coins = Number(studentRewardSnapshot?.coins ?? 0);
+  const availableCoins = Number(studentRewardSnapshot?.availableCoins ?? coins);
   const level = getStudentLevel(xp);
   const progress = level.next ? Math.min(100, Math.round(((xp - level.min) / (level.next - level.min)) * 100)) : 100;
   const allBadges = getStudentBadges();
   const badges = compact ? allBadges.slice(0, 4) : allBadges;
-  return `<section class="panel student-rewards-panel">${cardHeader(compact ? "XP & achievements" : "Your XP and achievements", `<a class="text-link" href="#rewards">Rewards ${icon("arrow")}</a>`)}<div class="student-reward-summary"><div><strong>${xp.toLocaleString()} <small>XP</small></strong><span>${level.name} level</span></div><div class="coin-balance"><span class="coin-mark">${icon("sparkles")}</span><strong>${coins}</strong><small>coins</small></div></div><div class="student-xp-track"><div><span>Progress to next level</span><strong>${level.next ? `${xp} / ${level.next} XP` : "Maximum level"}</strong></div><div class="progress-track"><i style="width:${progress}%"></i></div></div><div class="student-badge-list">${badges.map((badge) => `<span class="student-badge ${badge.earned ? "badge-earned" : "badge-locked"}" title="${escapeHtml(badge.detail)}"><span>${icon(badge.earned ? "check" : "sparkles")}</span>${escapeHtml(badge.title)}</span>`).join("")}</div><p class="demo-disclaimer">Points reflect recorded learning activity; they are not grades or verified mastery.</p></section>`;
+  return `<section class="panel student-rewards-panel">${cardHeader(compact ? "XP & achievements" : "Your XP and achievements", `<a class="text-link" href="#rewards">Rewards ${icon("arrow")}</a>`)}<div class="student-reward-summary"><div><strong>${xp.toLocaleString()} <small>XP</small></strong><span>${level.name} level</span></div><div class="coin-balance"><span class="coin-mark">${icon("sparkles")}</span><strong>${coins}</strong><small>coins · ${availableCoins} available</small></div></div><div class="student-xp-track"><div><span>Progress to next level</span><strong>${level.next ? `${xp} / ${level.next} XP` : "Maximum level"}</strong></div><div class="progress-track"><i style="width:${progress}%"></i></div></div><div class="student-badge-list">${badges.map((badge) => `<span class="student-badge ${badge.earned ? "badge-earned" : "badge-locked"}" title="${escapeHtml(badge.detail)}"><span>${icon(badge.earned ? "check" : "sparkles")}</span>${escapeHtml(badge.title)}</span>`).join("")}</div><p class="demo-disclaimer">Points reflect recorded learning activity; they are not grades or verified mastery.</p></section>`;
 }
 
 function renderStudentChallengeCards(limit = Number.POSITIVE_INFINITY) {
@@ -2247,7 +2255,12 @@ function renderStudentGamificationPage(route, state) {
   }
   if (route === "rewards") {
     const xp = Number(studentRewardSnapshot.xp ?? 0);
-    const coins = Number(studentRewardSnapshot.coins ?? 0);
+    const availableCoins = Number(studentRewardSnapshot.availableCoins ?? studentRewardSnapshot.coins ?? 0);
+    const pendingRedemptions = studentRewardSnapshot.pendingRedemptions ?? [];
+    const pendingRows = pendingRedemptions.map((request) => {
+      const item = (studentRewardSnapshot.catalog ?? []).find((catalogItem) => catalogItem.id === request.rewardId);
+      return `<div class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(item?.title || "In-app reward")}</strong><small>Requested ${new Date(request.createdAt).toLocaleString()}</small></span><span class="status-chip status-progress">Parent approval pending · ${request.cost} coins reserved</span></div>`;
+    }).join("");
     const level = getStudentLevel(xp);
     const items = studentRewardSnapshot.catalog ?? [];
     const levelPath = [
@@ -2261,7 +2274,7 @@ function renderStudentGamificationPage(route, state) {
     const certificates = studentRewardSnapshot.certificates ?? [];
     const certificateRows = certificates.length
       ? certificates.map((certificate) => `<article class="student-certificate"><span class="tag tag-blue">NON-CREDIT COMPLETION RECORD</span><h3>${escapeHtml(certificate.title)}</h3><p>Recorded ${new Date(certificate.date).toLocaleDateString()} · based on course activity; not a grade, qualification, or accredited certificate.</p></article>`).join("")
-      : '<p class="empty-state">Claim a challenge completed through course activity to create a completion record.</p>';
+      : '<p class="empty-state">Claim a challenge completed through recorded course or educator-reviewed activity to create a completion record.</p>';
     const ledger = studentRewardSnapshot.ledger ?? [];
     const ledgerRows = ledger.length
       ? ledger.map((entry) => {
@@ -2273,47 +2286,85 @@ function renderStudentGamificationPage(route, state) {
         return `<div class="spec-record"><span class="spec-record-copy"><strong>${escapeHtml(entry.details.label || "Reward activity")}</strong><small>${new Date(entry.createdAt).toLocaleString()}</small></span><span class="status-chip ${status}">${escapeHtml(amounts)}</span></div>`;
       }).join("")
       : '<p class="empty-state">Course activity will appear here after rewards are earned.</p>';
-    return `<div class="sample-banner">${icon("shield")}<span>XP and coins are account balances earned through recorded course activity. Coins can only unlock the in-app profile rewards shown here; they have no cash value.</span></div>${renderStudentRewardsPanel(state)}<section class="panel student-badges-panel">${cardHeader("Achievements", '<span class="subtle-label">RECORDED COURSE ACTIVITY</span>')}<div class="student-badge-grid">${getStudentBadges().map((badge) => `<article class="student-badge-card ${badge.earned ? "badge-earned" : "badge-locked"}"><span>${icon(badge.earned ? "check" : "sparkles")}</span><div><strong>${escapeHtml(badge.title)}</strong><small>${escapeHtml(badge.detail)}</small></div><span class="status-chip ${badge.earned ? "status-complete" : "status-locked"}">${badge.earned ? "Earned" : "Locked"}</span></article>`).join("")}</div></section><section class="panel student-certificate-panel">${cardHeader("Challenge completion records", '<span class="subtle-label">NON-CREDIT</span>')}<div class="student-certificate-list">${certificateRows}</div></section><section class="panel student-store-panel">${cardHeader("In-app rewards", '<span class="subtle-label">PROFILE UNLOCKS</span>')}<div class="student-store-grid">${items.map((item) => {
+    return `<div class="sample-banner">${icon("shield")}<span>XP and coins are earned from recorded learning activity and educator-reviewed work. Store items are in-app cosmetics only and have no cash value. Parent approval is required for redemptions.</span></div>${renderStudentRewardsPanel(state)}<section class="panel student-badges-panel">${cardHeader("Achievements", '<span class="subtle-label">RECORDED LEARNING ACTIVITY</span>')}<div class="student-badge-grid">${getStudentBadges().map((badge) => `<article class="student-badge-card ${badge.earned ? "badge-earned" : "badge-locked"}"><span>${icon(badge.earned ? "check" : "sparkles")}</span><div><strong>${escapeHtml(badge.title)}</strong><small>${escapeHtml(badge.detail)}</small></div><span class="status-chip ${badge.earned ? "status-complete" : "status-locked"}">${badge.earned ? "Earned" : "Locked"}</span></article>`).join("")}</div></section><section class="panel student-certificate-panel">${cardHeader("Challenge completion records", '<span class="subtle-label">NON-CREDIT</span>')}<div class="student-certificate-list">${certificateRows}</div></section>${pendingRows ? `<section class="panel">${cardHeader("Waiting for parent approval")}<div class="spec-record-list">${pendingRows}</div></section>` : ""}<section class="panel student-store-panel">${cardHeader("In-app rewards", '<span class="subtle-label">PROFILE UNLOCKS</span>')}<div class="student-store-grid">${items.map((item) => {
       const redeemed = studentRewardSnapshot.redeemedRewards.includes(item.id);
       const active = studentRewardSnapshot.activeCosmetic === item.id;
-      const canRedeem = coins >= item.cost && !redeemed;
-      return `<article class="student-store-item"><span class="store-item-icon">${icon(item.id === "study-theme" ? "grid" : "sparkles")}</span><h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(item.detail)}</p><div><strong>${item.cost}</strong><small>coins</small></div><button class="secondary-button" type="button" data-action="student-reward-action" data-reward-id="${escapeHtml(item.id)}" ${!redeemed && !canRedeem ? "disabled" : ""}>${active ? "Active" : redeemed ? "Activate" : `Unlock for ${item.cost} coins`}</button></article>`;
+      const pending = pendingRedemptions.some((request) => request.rewardId === item.id);
+      const canRedeem = availableCoins >= item.cost && !redeemed && item.active && !pending;
+      const label = active ? "Active" : redeemed ? "Activate" : pending ? "Awaiting parent approval" : !item.active ? "Unavailable" : `Request for ${item.cost} coins`;
+      return `<article class="student-store-item"><span class="store-item-icon">${icon(item.id === "study-theme" ? "grid" : "sparkles")}</span><h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(item.detail)}</p><div><strong>${item.cost}</strong><small>coins</small></div><button class="secondary-button" type="button" data-action="student-reward-action" data-reward-id="${escapeHtml(item.id)}" ${!redeemed && !canRedeem ? "disabled" : ""}>${label}</button></article>`;
     }).join("")}</div></section><section class="panel">${cardHeader("Recent reward activity", '<span class="subtle-label">LIVE ACCOUNT LEDGER</span>')}<div class="spec-record-list">${ledgerRows}</div></section><section class="panel student-level-panel">${cardHeader("XP levels", '<span class="subtle-label">ACCOUNT TOTAL</span>')}<div class="student-level-list">${levelPath.map(([, name, range]) => `<div class="${level.name === name ? "current-level" : ""}"><span>${icon(level.name === name ? "check" : "chart")}</span><strong>${name}</strong><small>${range}</small>${level.name === name ? '<span class="status-chip status-progress">Current</span>' : ""}</div>`).join("")}</div></section>`;
   }
   if (route === "leaderboard") {
-    const board = getStudentLeaderboard(state);
-    const categories = [["global", "All-time XP"], ["community", "XP earned in the last 7 days"]];
-    return `<div class="sample-banner">${icon("shield")}<span>Rankings contain only tenant learners whose parent or guardian opted in. Names are shortened, and rankings refresh when course rewards change.</span></div><section class="panel leaderboard-panel">${cardHeader("Learning community", '<span class="subtle-label">OPT-IN LEARNERS ONLY</span>')}<p class="leaderboard-intro">This board ranks recorded reward points only; it is not an academic comparison.</p><form class="leaderboard-filters"><label class="mock-field"><span>Ranking view</span><select data-leaderboard-filter="category">${categories.map(([value, label]) => `<option value="${value}" ${state.leaderboardView.category === value ? "selected" : ""}>${label}</option>`).join("")}</select></label></form><p class="leaderboard-category-label">${escapeHtml(board.category.label)} · sorted by ${escapeHtml(board.category.unit)}</p>${!board.currentIncluded ? '<p class="inline-notice">Your profile is private. Ask your parent or guardian to enable leaderboard sharing in Parent monitoring.</p>' : ""}<div class="leaderboard-list">${board.learners.map((learner, index) => `<div class="leaderboard-row ${learner.current ? "leaderboard-current" : ""}"><span class="leaderboard-rank">${String(index + 1).padStart(2, "0")}</span><span class="avatar ${learner.current ? "avatar-student" : "leaderboard-avatar"}">${escapeHtml(learner.name.split(" ").map((part) => part[0]).join(""))}</span><span class="leaderboard-learner"><strong>${escapeHtml(learner.name)}</strong><small>${learner.current ? "You · guardian consent saved" : "Guardian consent saved"}</small></span><strong class="leaderboard-xp">${Number(learner[board.category.metric]).toLocaleString()} ${escapeHtml(board.category.unit)}</strong></div>`).join("") || '<p class="empty-state">No learners have opted in to this tenant leaderboard yet.</p>'}</div><p class="demo-disclaimer">You can withdraw consent at any time from Parent monitoring. No course scores, grades, or assessment results appear here.</p></section>`;
+    const learners = studentRewardSnapshot.leaderboard ?? [];
+    const currentIncluded = learners.some((learner) => learner.current);
+    return `<div class="sample-banner">${icon("shield")}<span>Only learners with explicit guardian consent appear here. This leaderboard is visible only to signed-in EduPilot users.</span></div><section class="panel leaderboard-panel">${cardHeader("Learning community", '<span class="subtle-label">OPT-IN LEARNERS ONLY</span>')}<p class="leaderboard-intro">Ranks use XP only—not grades, course scores, or assessment results.</p><p class="leaderboard-category-label">All-time XP · all signed-in EduPilot users</p>${!currentIncluded ? '<p class="inline-notice">Your profile is private. Ask your parent or guardian to enable leaderboard sharing in Parent monitoring.</p>' : ""}<div class="leaderboard-list">${learners.map((learner) => `<div class="leaderboard-row ${learner.current ? "leaderboard-current" : ""}"><span class="leaderboard-rank">${String(learner.rank).padStart(2, "0")}</span><span class="avatar ${learner.current ? "avatar-student" : "leaderboard-avatar"}">${learner.hasPhoto ? `<img class="leaderboard-photo" src="/api/student-leaderboard/${encodeURIComponent(learner.id)}/avatar" alt="">` : escapeHtml(learner.displayName.split(" ").map((part) => part[0]).join(""))}</span><span class="leaderboard-learner"><strong>${escapeHtml(learner.displayName)}</strong><small>${learner.current ? "You · guardian consent saved" : "Guardian consent saved"}</small></span><strong class="leaderboard-xp">${Number(learner.xp).toLocaleString()} XP</strong></div>`).join("") || '<p class="empty-state">No learners have opted in to the global leaderboard yet.</p>'}</div><p class="demo-disclaimer">A parent or guardian can withdraw sharing at any time from Parent monitoring. DOB, certificates, email, and academic profile are never shown.</p></section>`;
   }
   return "";
 }
 
+async function renderSignedInStudentLeaderboard() {
+  const app = document.querySelector("#app");
+  const routeAtStart = window.location.hash.slice(1);
+  const title = "Learning community";
+  const subtitle = "CONSENT-GATED GLOBAL XP LEADERBOARD";
+  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading the signed-in learner leaderboard…</p></section>', title, subtitle);
+  try {
+    const { learners } = await edupilotApi.request("/api/student-rewards/leaderboard");
+    if (window.location.hash.slice(1) !== routeAtStart) return;
+    const rows = learners.map((learner) => `<div class="leaderboard-row">
+      <span class="leaderboard-rank">${String(learner.rank).padStart(2, "0")}</span>
+      <span class="avatar leaderboard-avatar">${learner.hasPhoto
+        ? `<img class="leaderboard-photo" src="/api/student-leaderboard/${encodeURIComponent(learner.id)}/avatar" alt="">`
+        : escapeHtml(learner.displayName.split(" ").map((part) => part[0]).join(""))}</span>
+      <span class="leaderboard-learner"><strong>${escapeHtml(learner.displayName)}</strong><small>Guardian consent saved</small></span>
+      <strong class="leaderboard-xp">${Number(learner.xp).toLocaleString()} XP</strong>
+    </div>`).join("");
+    const content = `<div class="sample-banner">${icon("shield")}<span>Only learners with active, explicit guardian consent appear here. This leaderboard is available only to signed-in EduPilot users.</span></div>
+      <section class="panel leaderboard-panel">${cardHeader("Learning community", '<span class="subtle-label">OPT-IN LEARNERS ONLY</span>')}
+        <p class="leaderboard-intro">Ranks use XP only—not grades, course scores, or assessment results.</p>
+        <div class="leaderboard-list">${rows || '<p class="empty-state">No learners have opted in to the global leaderboard yet.</p>'}</div>
+        <p class="demo-disclaimer">Only the chosen display name, consented profile photo, XP and rank are shown. DOB, certificates, email and academic profile remain private.</p>
+      </section>`;
+    app.innerHTML = renderShell(content, title, subtitle);
+  } catch (error) {
+    if (window.location.hash.slice(1) !== routeAtStart) return;
+    app.innerHTML = renderShell(learningServiceError(error.message), title, subtitle);
+  }
+}
+
 function renderStudentDashboardFeatures(state) {
   const leaderboard = (studentRewardSnapshot?.leaderboard ?? []).slice(0, 3);
-  return `<div class="student-feature-grid">${renderStudentRewardsPanel(state, true)}<section class="panel"><h2>Learning progress</h2><p>View course completions and teacher-reviewed assessment records from your account.</p><a class="secondary-button" href="#progress">Open recorded progress ${icon("arrow")}</a></section></div><section class="panel student-challenges-panel">${cardHeader("Current challenges", '<a class="text-link" href="#challenges">View all ' + icon("arrow") + "</a>")}<div class="student-challenge-grid">${renderStudentChallengeCards(2)}</div></section><section class="panel student-leaderboard-preview">${cardHeader("Opt-in leaderboard", '<a class="text-link" href="#leaderboard">Open leaderboard ' + icon("arrow") + "</a>")}<div class="leaderboard-list">${leaderboard.map((learner, index) => `<div class="leaderboard-row ${learner.current ? "leaderboard-current" : ""}"><span class="leaderboard-rank">${String(index + 1).padStart(2, "0")}</span><span class="leaderboard-learner"><strong>${escapeHtml(learner.displayName)}</strong><small>${learner.current ? "You" : "Guardian consent saved"}</small></span><strong class="leaderboard-xp">${Number(learner.xp).toLocaleString()} XP</strong></div>`).join("") || '<p class="empty-state">No learners have opted in yet.</p>'}</div></section>`;
+  return `<div class="student-feature-grid">${renderStudentRewardsPanel(state, true)}<section class="panel"><h2>Learning progress</h2><p>View course completions and teacher-reviewed assessment records from your account.</p><a class="secondary-button" href="#progress">Open recorded progress ${icon("arrow")}</a></section></div><section class="panel student-challenges-panel">${cardHeader("Current challenges", '<a class="text-link" href="#challenges">View all ' + icon("arrow") + "</a>")}<div class="student-challenge-grid">${renderStudentChallengeCards(2)}</div></section><section class="panel student-leaderboard-preview">${cardHeader("Opt-in leaderboard", '<a class="text-link" href="#leaderboard">Open leaderboard ' + icon("arrow") + "</a>")}<div class="leaderboard-list">${leaderboard.map((learner) => `<div class="leaderboard-row ${learner.current ? "leaderboard-current" : ""}"><span class="leaderboard-rank">${String(learner.rank).padStart(2, "0")}</span><span class="avatar leaderboard-avatar">${learner.hasPhoto ? `<img class="leaderboard-photo" src="/api/student-leaderboard/${encodeURIComponent(learner.id)}/avatar" alt="">` : escapeHtml(learner.displayName.split(" ").map((part) => part[0]).join(""))}</span><span class="leaderboard-learner"><strong>${escapeHtml(learner.displayName)}</strong><small>${learner.current ? "You" : "Guardian consent saved"}</small></span><strong class="leaderboard-xp">${Number(learner.xp).toLocaleString()} XP</strong></div>`).join("") || '<p class="empty-state">No learners have opted in yet.</p>'}</div></section>`;
 }
 
 function renderGamificationPolicyPage() {
+  if (currentApiUser()?.role !== "admin") {
+    return '<section class="panel"><h2>Tenant administrator access required</h2><p>Sign in as an approved tenant administrator to configure account-backed learning rewards.</p><a class="button button-primary" href="#admin-login">Administrator sign in</a></section>';
+  }
   const state = readLearningDemoState();
   const rules = adminGamificationPolicy?.rules ?? state.gamificationRules;
-  const parentApprovalRequired = adminGamificationPolicy?.parentApprovalRequired ?? rules.parentApprovalRequired;
+  const catalog = adminGamificationPolicy?.catalog ?? [];
+  const redemptionApprovalRequired = adminGamificationPolicy?.redemptionApprovalRequired ?? true;
   const certificatePreviews = adminGamificationPolicy?.certificatePreviews ?? rules.certificatePreviews;
   const earningRules = [
     ["lesson", "Complete a lesson"],
-    ["practiceSet", "Finish a practice set"],
-    ["studyActivity", "Complete a study activity"],
+    ["practiceSet", "Submit a practice assessment"],
+    ["studyActivity", "Educator-reviewed activity"],
     ["dailyChallenge", "Claim a daily challenge"],
     ["weeklyChallenge", "Claim a weekly challenge"],
     ["skillChallenge", "Claim a skill challenge"],
-    ["assignmentComplete", "Complete an assignment"],
-    ["quizPassed", "Pass a sample quiz"],
-    ["scoreAbove90", "Reach a sample score above 90%"],
+    ["assignmentComplete", "Receive a reviewed assignment grade"],
+    ["quizPassed", "Pass a server-scored practice assessment"],
+    ["scoreAbove90", "Score above 90% on server-scored practice"],
     ["learningStreak7", "Reach a 7-day learning streak"],
   ];
-  return `<div class="sample-banner">${icon("shield")}<span>Configure the tenant's sample reward values. Rules only affect future demo rewards and never grant cash or academic credit.</span></div><section class="panel">${cardHeader("XP and demo coin rules", `<span class="subtle-label">${currentApiUser()?.role === "admin" ? "TENANT POLICY" : "LOCAL PREVIEW"}</span>`)}<form class="mock-form" data-form="gamification-policy"><div class="gamification-rule-list">${earningRules.map(([key, label]) => {
+  const ruleRows = earningRules.map(([key, label]) => {
     const rule = rules[key] ?? { xp: 0, coins: 0 };
-    return `<div class="gamification-rule-row"><strong>${escapeHtml(label)}</strong><label class="mock-field"><span>XP</span><input type="number" min="0" max="1000" step="1" name="${key}Xp" value="${Number(rule.xp)}" required></label><label class="mock-field"><span>Demo coins</span><input type="number" min="0" max="500" step="1" name="${key}Coins" value="${Number(rule.coins)}" required></label></div>`;
-  }).join("")}</div><div class="mock-fields"><label class="mock-check"><input name="parentApprovalRequired" type="checkbox" ${parentApprovalRequired ? "checked" : ""}><span>Require parent/guardian opt-in before showing this learner in ranking previews</span></label><label class="mock-check"><input name="certificatePreviews" type="checkbox" ${certificatePreviews ? "checked" : ""}><span>Create non-official certificate previews when challenges are claimed</span></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save reward policy</button></div></form></section><section class="panel">${cardHeader("Policy connections")}<div class="spec-record-actions"><a class="secondary-button" href="#challenges">Review challenge rewards ${icon("arrow")}</a><a class="secondary-button" href="#leaderboard">Review ranking privacy ${icon("arrow")}</a><a class="secondary-button" href="#parent-monitoring">Parent opt-in settings ${icon("arrow")}</a></div><p class="demo-disclaimer">Changes apply to future server-recorded demo reward events; past ledger entries remain unchanged.</p></section>`;
+    return `<div class="gamification-rule-row"><strong>${escapeHtml(label)}</strong><label class="mock-field"><span>XP</span><input type="number" min="0" max="1000" step="1" name="${key}Xp" value="${Number(rule.xp)}" required></label><label class="mock-field"><span>Coins</span><input type="number" min="0" max="500" step="1" name="${key}Coins" value="${Number(rule.coins)}" required></label></div>`;
+  }).join("");
+  const catalogRows = catalog.map((item) => `<div class="gamification-rule-row"><strong>${escapeHtml(item.title)}</strong><label class="mock-field"><span>Coin cost</span><input type="number" min="1" max="5000" step="1" name="catalog-${escapeHtml(item.id)}-cost" value="${Number(item.cost)}" required></label><label class="mock-check"><input type="checkbox" name="catalog-${escapeHtml(item.id)}-active" ${item.active ? "checked" : ""}><span>Available</span></label></div>`).join("");
+  return `<div class="sample-banner">${icon("shield")}<span>Configure recorded learning-activity rewards and in-app cosmetic requests. Coins have no cash value; approved items are fulfilled only inside EduPilot.</span></div><section class="panel">${cardHeader("Recorded learning reward rules", '<span class="subtle-label">TENANT POLICY</span>')}<form class="mock-form" data-form="gamification-policy"><div class="gamification-rule-list">${ruleRows}</div><h3>In-app rewards catalog</h3><div class="gamification-rule-list">${catalogRows || '<p class="empty-state">Reward catalog unavailable.</p>'}</div><div class="mock-fields"><p class="field-hint">Leaderboard sharing always requires explicit parent/guardian consent.</p><label class="mock-check"><input name="redemptionApprovalRequired" type="checkbox" ${redemptionApprovalRequired ? "checked" : ""}><span>Require parent/guardian approval before redeeming in-app rewards</span></label><label class="mock-check"><input name="certificatePreviews" type="checkbox" ${certificatePreviews ? "checked" : ""}><span>Create non-accredited completion records when challenges are claimed</span></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save reward policy</button></div></form></section><section class="panel">${cardHeader("Policy connections")}<div class="spec-record-actions"><a class="secondary-button" href="#challenges">Review challenge rewards ${icon("arrow")}</a><a class="secondary-button" href="#leaderboard">Review ranking privacy ${icon("arrow")}</a><a class="secondary-button" href="#parent-monitoring">Parent approvals and consent ${icon("arrow")}</a></div><p class="demo-disclaimer">Changes apply to future account-backed reward events. Past ledger entries remain unchanged.</p></section>`;
 }
 
 function renderAdaptiveLearningPage() {
@@ -3351,6 +3402,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
               ${icon(itemIcon)}<span>${label}</span>${route === "support" ? '<span class="nav-dot"></span>' : ""}
             </a>`).join("")}
           ${extraNavigation}
+          ${!primaryRoutes.has("leaderboard") ? `<a class="nav-link ${activeRoute === "leaderboard" ? "active" : ""}" href="#leaderboard" ${activeRoute === "leaderboard" ? 'aria-current="page"' : ""}>${icon("sparkles")}<span>XP leaderboard</span></a>` : ""}
         </nav>
         <div class="sidebar-bottom">
           ${sidebarPlanCard}
@@ -3445,6 +3497,67 @@ function renderAdminApplicationVerificationStep(form, application) {
     <div class="educator-otp-resend"><button class="secondary-button" type="button" data-action="resend-admin-code">Resend email code</button></div>`;
 }
 
+function renderSuperAdminBootstrapVerificationStep(form, application) {
+  form.dataset.applicationId = application.applicationId;
+  form.dataset.form = "super-admin-bootstrap-verify";
+  form.innerHTML = `<h2>Verify your email</h2>
+    <p class="auth-subtitle">Enter the 6-digit code sent to ${escapeHtml(application.email)}.</p>
+    ${application.existing ? `<p class="field-hint">${escapeHtml(application.message)}</p>` : ""}
+    ${application.delivery?.status === "failed" ? `<p class="field-hint" role="alert">${escapeHtml(application.message)}</p>` : ""}
+    <p class="field-hint">During local development, the code appears in the server terminal.</p>
+    <p class="field-hint">Email verification creates the first global Super Admin account. After verification, you will be signed in automatically.</p>
+    <label>Email verification code<input name="emailCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
+    <p class="form-feedback" role="status" aria-live="polite"></p>
+    <button class="button button-primary button-full" type="submit">Verify and create Super Admin</button>
+    <div class="educator-otp-resend"><button class="secondary-button" type="button" data-action="resend-super-admin-bootstrap-code">Resend email code</button></div>`;
+}
+
+function renderFirstSuperAdminSignupForm() {
+  return `<form class="auth-form" data-form="super-admin-bootstrap" enctype="multipart/form-data">
+    <div class="form-row"><label>Your full name<input type="text" name="name" maxlength="100" autocomplete="name" required></label><label>Email address<input type="email" name="email" maxlength="254" autocomplete="email" required></label></div>
+    <label>Create password<input type="password" name="password" minlength="12" maxlength="72" autocomplete="new-password" placeholder="At least 12 characters; 72 UTF-8 bytes max" required></label>
+    <label>Profile photo (JPG or PNG)<input type="file" name="profilePhoto" accept=".jpg,.jpeg,.png,image/jpeg,image/png" required></label>
+    <p class="field-hint">The first verified account becomes the global Super Admin. The photo is malware-scanned and limited to 10 MB. SMTP must be configured on production servers for email verification.</p>
+    <label class="remember-row"><input type="checkbox" name="termsAccepted" value="true" required><span>I agree to the Terms and Privacy Policy.</span></label>
+    <button class="button button-primary button-full" type="submit">Send verification code ${icon("arrow")}</button><p class="form-feedback" role="status" aria-live="polite"></p>
+  </form>`;
+}
+
+function renderAdminApplicationForm() {
+  return `<form class="auth-form" data-form="admin-signup" enctype="multipart/form-data">
+    <div class="form-row"><label>Your full name<input type="text" name="name" maxlength="100" autocomplete="name" required></label><label>Email address<input type="email" name="email" maxlength="254" autocomplete="email" required></label></div>
+    <label>Create password<input type="password" name="password" minlength="12" maxlength="72" autocomplete="new-password" placeholder="At least 12 characters; 72 UTF-8 bytes max" required></label>
+    <label>Organization name<input type="text" name="organizationName" minlength="2" maxlength="160" autocomplete="organization" required></label>
+    <label>Profile photo (JPG or PNG)<input type="file" name="profilePhoto" accept=".jpg,.jpeg,.png,image/jpeg,image/png" required></label>
+    <label>Government ID (PDF, JPG or PNG)<input type="file" name="identityDocument" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" required></label>
+    <label>Organization authorization proof (PDF, JPG or PNG)<input type="file" name="authorizationDocument" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" required></label>
+    <p class="field-hint">Each file is malware-scanned and limited to 10 MB. Documents are available only to the Super Admin for manual review; their authenticity is not independently verified.</p>
+    <label class="remember-row"><input type="checkbox" name="termsAccepted" value="true" required><span>I agree to the Terms and Privacy Policy and consent to review of the submitted documents for this admin application.</span></label>
+    <button class="button button-primary button-full" type="submit">Submit admin application ${icon("arrow")}</button><p class="form-feedback" role="status" aria-live="polite"></p>
+  </form>`;
+}
+
+async function loadAdminOnboardingMode() {
+  const container = document.querySelector("[data-admin-onboarding-container]");
+  if (!container) return;
+  container.innerHTML = '<p class="field-hint" role="status">Checking whether the first Super Admin is set up…</p>';
+  try {
+    const result = await edupilotApi.request("/api/auth/admin-onboarding/status");
+    if (!container.isConnected) return;
+    const firstAdmin = result.mode === "bootstrap";
+    container.innerHTML = firstAdmin ? renderFirstSuperAdminSignupForm() : renderAdminApplicationForm();
+    const description = document.querySelector("[data-admin-onboarding-description]");
+    if (description) {
+      description.textContent = firstAdmin
+        ? "Create the first account with your profile details and email OTP. This account receives global Super Admin access."
+        : "Submit your organization and supporting documents. A Super Admin must review your request and assign your organization before admin access is enabled.";
+    }
+  } catch (error) {
+    if (!container.isConnected) return;
+    container.innerHTML = `<p class="form-feedback" role="alert">${escapeHtml(error.message)}</p><button class="secondary-button" type="button" data-action="load-admin-onboarding">Try again</button>`;
+  }
+}
+
 function renderFamilyAccountEmailVerifiedStep(form, result) {
   const isStudent = result.role === "student";
   const loginRoute = isStudent ? "student-login" : "parent-login";
@@ -3483,7 +3596,7 @@ function renderAuth(route) {
             <div class="splash-pill"><span></span> YOUR PERSONAL LEARNING COMPANION</div>
             <h1>Learning that<br>moves <span>you forward.</span></h1>
             <p>Explore original learning resources and published courses. Curriculum references are sourced, and course alignment is shown only when reviewed.</p>
-            <div class="splash-actions"><a class="button button-white" href="#login">Sign in ${icon("arrow")}</a><a class="button button-splash-outline" href="#signup">Create family account</a></div>
+            <div class="splash-actions"><a class="button button-white" href="#login">Sign in ${icon("arrow")}</a><a class="button button-splash-outline" href="#signup">Create family account</a><a class="button button-splash-outline" href="#admin-signup">Join as admin</a></div>
             <div class="splash-trust" data-public-home-catalog aria-live="polite"><span>Loading public courses…</span></div>
           </div>
           <div class="splash-footer"><span>© 2026 EduPilot Academy</span><nav class="splash-public-nav" aria-label="Public pages"><a href="#public-about">About</a><a href="#public-programs">Programs</a><a href="#public-curriculum">Curriculum</a><a href="#public-pricing">Plans</a><a href="#public-contact">Contact</a></nav></div>
@@ -3536,19 +3649,9 @@ function renderAuth(route) {
       </section>`,
     "admin-signup": `
       <section class="auth-layout">
-        <div class="auth-brand-panel"><a class="brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><div class="auth-quote"><span class="quote-mark">${icon("shield")}</span><h2>Request trusted<br>academy access.</h2><p>Every admin request is reviewed by the Super Admin before tenant access is granted.</p></div><div class="auth-panel-footer">Admin applications require email verification and document review.</div></div>
-        <div class="auth-form-panel"><div class="auth-form-wrap"><a class="brand auth-mobile-brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><a class="back-link" href="#admin-login">← Back to admin sign in</a><p class="eyebrow">ADMIN ACCESS REQUEST</p><h1>Join as admin</h1><p class="auth-subtitle">Submit your details and supporting documents. A Super Admin must review your request and assign your organization before admin access is enabled.</p>
-          <form class="auth-form" data-form="admin-signup" enctype="multipart/form-data">
-            <div class="form-row"><label>Your full name<input type="text" name="name" maxlength="100" autocomplete="name" required></label><label>Email address<input type="email" name="email" maxlength="254" autocomplete="email" required></label></div>
-            <label>Create password<input type="password" name="password" minlength="12" maxlength="72" autocomplete="new-password" placeholder="At least 12 characters; 72 UTF-8 bytes max" required></label>
-            <label>Organization name<input type="text" name="organizationName" minlength="2" maxlength="160" autocomplete="organization" required></label>
-            <label>Profile photo (JPG or PNG)<input type="file" name="profilePhoto" accept=".jpg,.jpeg,.png,image/jpeg,image/png" required></label>
-            <label>Government ID (PDF, JPG or PNG)<input type="file" name="identityDocument" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" required></label>
-            <label>Organization authorization proof (PDF, JPG or PNG)<input type="file" name="authorizationDocument" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" required></label>
-            <p class="field-hint">Each file is malware-scanned and limited to 10 MB. Documents are available only to the Super Admin for manual review; their authenticity is not independently verified.</p>
-            <label class="remember-row"><input type="checkbox" name="termsAccepted" value="true" required><span>I agree to the Terms and Privacy Policy and consent to review of the submitted documents for this admin application.</span></label>
-            <button class="button button-primary button-full" type="submit">Submit admin application ${icon("arrow")}</button><p class="form-feedback" role="status" aria-live="polite"></p>
-          </form>
+        <div class="auth-brand-panel"><a class="brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><div class="auth-quote"><span class="quote-mark">${icon("shield")}</span><h2>Trusted access<br>for every academy.</h2><p>The first verified account becomes the global Super Admin. Later admin requests require document review and approval.</p></div><div class="auth-panel-footer">First account: email verified · Later accounts: Super Admin approved</div></div>
+        <div class="auth-form-panel"><div class="auth-form-wrap"><a class="brand auth-mobile-brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><a class="back-link" href="#admin-login">← Back to admin sign in</a><p class="eyebrow">ADMIN ACCESS</p><h1>Join as admin</h1><p class="auth-subtitle" data-admin-onboarding-description>Checking first-time setup…</p>
+          <div data-admin-onboarding-container><p class="field-hint" role="status">Checking whether the first Super Admin is set up…</p></div>
           <p class="auth-switch">Already have an account? <a href="#admin-login">Sign in</a></p>
         </div></div>
       </section>`,
@@ -3606,6 +3709,9 @@ let familyPlannerState = {
   activities: [],
   learners: [],
   leaderboardLearners: [],
+  rewardRedemptions: [],
+  leaderboardError: null,
+  rewardRedemptionsError: null,
   leaderboardLoadedAt: 0,
   accountId: null,
   loadedAt: 0,
@@ -3803,9 +3909,18 @@ function renderPublicPrograms(catalog, catalogError) {
     return `<section class="public-feature-grid" aria-live="polite"><article class="public-feature-card"><p role="status">Loading published courses…</p></article></section>`;
   }
   const courses = Array.isArray(catalog.courses) ? catalog.courses : [];
-  return `<section class="public-feature-grid" aria-label="Published EduPilot courses">
+  const grades = [...new Set(courses.map((course) => String(course.grade || "").trim()).filter(Boolean))].sort();
+  const subjects = [...new Set(courses.map((course) => String(course.subject || "").trim()).filter(Boolean))].sort();
+  return `${courses.length ? `
+    <form class="public-course-filters" data-course-filters>
+      <label class="public-filter-search"><span>Search programs</span><input type="search" name="query" placeholder="Search courses and subjects" autocomplete="off"></label>
+      <label><span>All grades</span><select name="grade"><option value="">All grades</option>${grades.map((grade) => `<option value="${escapeHtml(grade)}">${escapeHtml(grade)}</option>`).join("")}</select></label>
+      <label><span>All subjects</span><select name="subject"><option value="">All subjects</option>${subjects.map((subject) => `<option value="${escapeHtml(subject)}">${escapeHtml(subject)}</option>`).join("")}</select></label>
+      <p class="course-filter-feedback" role="status" aria-live="polite"></p>
+    </form>` : ""}
+    <section class="public-feature-grid" aria-label="Published EduPilot courses">
     ${courses.length ? courses.map((course) => `
-      <article class="public-feature-card">
+      <article class="public-feature-card course-card-option" data-course-grade="${escapeHtml(course.grade || "")}" data-course-subject="${escapeHtml(course.subject || "")}" data-course-board="" data-course-language="">
         <span class="tag tag-blue">Published course</span>
         <h2>${escapeHtml(course.title)}</h2>
         <p>${escapeHtml(course.description || "No course description has been provided.")}</p>
@@ -3875,18 +3990,38 @@ function renderFamilyPlannerPage(route) {
   const subtitle = route === "parent-monitoring"
     ? "LIVE LEARNER PRIVACY · EXPLICIT LEADERBOARD CONSENT"
     : "FAMILY ROUTINES · GOALS · EXPENSES · ACTIVITIES";
+  const data = familyPlannerState;
+  const leaderboardConsentPanel = route === "parent-monitoring"
+    ? `<section class="panel">${cardHeader("Leaderboard privacy")}
+        <p>Turning sharing on makes the chosen display name, profile photo (or a default avatar), XP and rank visible to all signed-in EduPilot users. Date of birth, certificates, email and academic details stay private. You can revoke consent at any time.</p>
+        <div class="spec-record-list">${data.leaderboardError
+    ? `<p role="alert">Leaderboard privacy settings unavailable: ${escapeHtml(data.leaderboardError)}</p><button class="secondary-button" type="button" data-planner-action="reload">Try again</button>`
+    : data.leaderboardLearners.length
+      ? data.leaderboardLearners.map((learner) => `<form class="spec-record leaderboard-consent-row" data-form="leaderboard-consent" data-learner-id="${escapeHtml(String(learner.learner_id))}"><span class="spec-record-copy"><strong>${escapeHtml(learner.learner_name)}</strong><small>${learner.opted_in ? "Sharing enabled" : "Private · not ranked"}${learner.has_profile_photo ? " · photo available" : " · default avatar"}</small></span><label class="mock-field"><span>Chosen leaderboard display name</span><input name="displayName" maxlength="40" value="${escapeHtml(learner.display_name || "")}" placeholder="Not the account email"></label><label class="mock-check"><input name="optIn" type="checkbox" ${learner.opted_in ? "checked" : ""}><span>Share display name, photo, XP and rank with all signed-in users</span></label><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">${learner.opted_in ? "Save privacy setting" : "Enable sharing"}</button></div></form>`).join("")
+      : '<p class="empty-state">No actively linked learner accounts are available to manage.</p>'}</div>
+      </section>`
+    : "";
+  const rewardApprovalPanel = route === "parent-monitoring"
+    ? `<section class="panel">${cardHeader("Student in-app reward requests")}
+        <p>Approve a learner’s request before coins are spent. Declined requests release their reserved coins. These rewards are in-app cosmetics only and have no cash value.</p>
+        <div class="spec-record-list">${data.rewardRedemptionsError
+    ? `<p role="alert">Reward requests unavailable: ${escapeHtml(data.rewardRedemptionsError)}</p>`
+    : data.rewardRedemptions.length
+      ? data.rewardRedemptions.map((request) => `<article class="panel family-submission-card"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(request.learner_name)}</span><h3>${escapeHtml(request.reward_title)}</h3></div><span class="status-chip ${request.status === "pending_parent" ? "status-progress" : request.status === "approved" ? "status-complete" : "status-locked"}">${escapeHtml(request.status.replaceAll("_", " "))}</span></div><p>${Number(request.cost)} coins · requested ${new Date(request.created_at).toLocaleString()}</p>${request.review_note ? `<p class="field-hint">Review note: ${escapeHtml(request.review_note)}</p>` : ""}${request.status === "pending_parent" ? `<form class="mock-form" data-form="family-reward-redemption-review" data-redemption-id="${escapeHtml(request.id)}"><label class="mock-field"><span>Optional note</span><input name="note" maxlength="500"></label><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit" name="decision" value="rejected">Decline</button><button class="button button-primary" type="submit" name="decision" value="approved">Approve and spend coins</button></div></form>` : ""}</article>`).join("")
+      : '<p class="empty-state">No student reward requests yet.</p>'}</div>
+      </section>`
+    : "";
   if (familyPlannerState.loading && familyPlannerState.accountId === currentApiUserId()) {
     return { title, subtitle, content: '<section class="panel"><p role="status">Loading your family planner…</p></section>' };
   }
   if (familyPlannerState.error) {
     const error = familyPlannerState.error;
-    const content = error.code === "plan_required"
+    const plannerErrorPanel = error.code === "plan_required"
       ? `<section class="panel home-gate">${icon("lock")}<h2>Family Home School plan required</h2><p>An active Family Home School plan is required to access planner records.</p><a class="button button-primary" href="#plan-subscription">Review plans ${icon("arrow")}</a></section>`
       : `<section class="panel"><h2>Planner unavailable</h2><p>${escapeHtml(error.message)}</p><button class="secondary-button" type="button" data-planner-action="reload">Try again</button></section>`;
-    return { title, subtitle, content };
+    return { title, subtitle, content: `${plannerErrorPanel}${leaderboardConsentPanel}${rewardApprovalPanel}` };
   }
 
-  const data = familyPlannerState;
   const weekdayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const now = new Date();
   const monthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
@@ -3924,16 +4059,9 @@ function renderFamilyPlannerPage(route) {
   }).join("");
   const days = [["1", "Mon"], ["2", "Tue"], ["3", "Wed"], ["4", "Thu"], ["5", "Fri"], ["6", "Sat"], ["0", "Sun"]];
 
-  const leaderboardConsentPanel = route === "parent-monitoring"
-    ? `<section class="panel">${cardHeader("Leaderboard privacy")}
-        <p>Only learners you actively link can be managed here. Turning sharing on allows their abbreviated name and live XP totals to appear to opted-in learners in this tenant. It can be turned off at any time.</p>
-        <div class="spec-record-list">${data.leaderboardLearners.length
-    ? data.leaderboardLearners.map((learner) => `<form class="spec-record leaderboard-consent-row" data-form="leaderboard-consent" data-learner-id="${escapeHtml(String(learner.learner_id))}"><span class="spec-record-copy"><strong>${escapeHtml(learner.learner_name)}</strong><small>${learner.opted_in ? "Sharing enabled" : "Private · not ranked"}</small></span><label class="mock-check"><input name="optIn" type="checkbox" ${learner.opted_in ? "checked" : ""}><span>Share abbreviated name and XP</span></label><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">${learner.opted_in ? "Save privacy setting" : "Enable sharing"}</button></div></form>`).join("")
-    : '<p class="empty-state">No actively linked learner accounts are available to manage.</p>'}</div>
-      </section>`
-    : "";
   const content = `<div class="sample-banner">${icon("shield")}<span>Planner entries are saved in PostgreSQL under your family account. They are separate from Home School admin-managed attendance and do not sync with external calendars. Existing fictional sample entries were not imported.</span></div>
     ${leaderboardConsentPanel}
+    ${rewardApprovalPanel}
     <div class="spec-stats"><article class="spec-stat-card"><strong>${data.routines.filter((item) => item.isActive).length}</strong><small>Active weekly routines</small></article><article class="spec-stat-card"><strong>${data.goals.filter((item) => item.status === "active").length}</strong><small>Active family goals</small></article><article class="spec-stat-card"><strong>${upcoming}</strong><small>Upcoming activities</small></article><article class="spec-stat-card"><strong>PKR ${(monthExpenses / 100).toLocaleString("en-PK", { maximumFractionDigits: 2 })}</strong><small>Expenses this month</small></article></div>
     <div class="spec-record-actions"><a class="secondary-button" href="/homeschool" target="_blank" rel="noopener noreferrer">Open Home School admin calendar and attendance ${icon("arrow")}</a></div>
     <div class="family-planner-grid">
@@ -3996,23 +4124,56 @@ async function loadFamilyPlannerPage(route, force = false) {
   familyPlannerState.accountId = accountId;
   familyPlannerState.loading = true;
   familyPlannerState.error = null;
+  if (route === "parent-monitoring") {
+    familyPlannerState.leaderboardLearners = [];
+    familyPlannerState.leaderboardError = null;
+    familyPlannerState.rewardRedemptions = [];
+    familyPlannerState.rewardRedemptionsError = null;
+    familyPlannerState.leaderboardLoadedAt = 0;
+  }
   const loadingPage = renderFamilyPlannerPage(route);
   document.querySelector("#app").innerHTML = renderShell(loadingPage.content, loadingPage.title, loadingPage.subtitle);
   try {
-    const [result, leaderboardConsent] = await Promise.all([
+    const [plannerResult, leaderboardConsentResult, rewardRedemptionsResult] = await Promise.allSettled([
       edupilotApi.request("/api/family/planner"),
       route === "parent-monitoring"
         ? edupilotApi.request("/api/family/leaderboard-consent")
         : Promise.resolve({ learners: [] }),
+      route === "parent-monitoring"
+        ? edupilotApi.request("/api/family/student-reward-redemptions")
+        : Promise.resolve({ redemptions: [] }),
     ]);
     if (currentApiUserId() !== accountId) return;
-    familyPlannerState.routines = Array.isArray(result.routines) ? result.routines : [];
-    familyPlannerState.goals = Array.isArray(result.goals) ? result.goals : [];
-    familyPlannerState.expenses = Array.isArray(result.expenses) ? result.expenses : [];
-    familyPlannerState.activities = Array.isArray(result.activities) ? result.activities : [];
-    familyPlannerState.learners = Array.isArray(result.learners) ? result.learners : [];
-    familyPlannerState.leaderboardLearners = Array.isArray(leaderboardConsent.learners) ? leaderboardConsent.learners : [];
-    familyPlannerState.leaderboardLoadedAt = route === "parent-monitoring" ? Date.now() : 0;
+    if (plannerResult.status === "fulfilled") {
+      const result = plannerResult.value;
+      familyPlannerState.routines = Array.isArray(result.routines) ? result.routines : [];
+      familyPlannerState.goals = Array.isArray(result.goals) ? result.goals : [];
+      familyPlannerState.expenses = Array.isArray(result.expenses) ? result.expenses : [];
+      familyPlannerState.activities = Array.isArray(result.activities) ? result.activities : [];
+      familyPlannerState.learners = Array.isArray(result.learners) ? result.learners : [];
+      familyPlannerState.error = null;
+    } else {
+      familyPlannerState.error = plannerResult.reason;
+    }
+    if (route === "parent-monitoring") {
+      if (leaderboardConsentResult.status === "fulfilled") {
+        familyPlannerState.leaderboardLearners = Array.isArray(leaderboardConsentResult.value.learners)
+          ? leaderboardConsentResult.value.learners
+          : [];
+        familyPlannerState.leaderboardError = null;
+      } else {
+        familyPlannerState.leaderboardError = leaderboardConsentResult.reason?.message || "Unable to load privacy settings.";
+      }
+      if (rewardRedemptionsResult.status === "fulfilled") {
+        familyPlannerState.rewardRedemptions = Array.isArray(rewardRedemptionsResult.value.redemptions)
+          ? rewardRedemptionsResult.value.redemptions
+          : [];
+        familyPlannerState.rewardRedemptionsError = null;
+      } else {
+        familyPlannerState.rewardRedemptionsError = rewardRedemptionsResult.reason?.message || "Unable to load student reward requests.";
+      }
+      familyPlannerState.leaderboardLoadedAt = Date.now();
+    }
     familyPlannerState.loadedAt = Date.now();
   } catch (error) {
     if (familyPlannerState.accountId === accountId) {
@@ -4443,7 +4604,7 @@ function renderLearningPage(route) {
       content: renderStudentGamificationPage("rewards", readLearningDemoState()),
     },
     leaderboard: {
-      subtitle: "PRIVATE FICTIONAL LEARNING BOARD",
+      subtitle: "CONSENT-GATED GLOBAL XP LEADERBOARD",
       content: renderStudentGamificationPage("leaderboard", readLearningDemoState()),
     },
     assessments: {
@@ -4884,13 +5045,13 @@ const specPageData = {
     links: [["Assigned learners", "tutor-roster"], ["Class schedule", "tutor-scheduling"], ["Assessment design", "assessment-studio"], ["Marking queue", "marking-queue"]],
   },
   "gamification-admin": {
-    description: "Preview configurable reward, challenge, certificate, and leaderboard policies for an academy administrator.",
-    notice: "These settings do not grant real benefits, affect learner standing, or expose a real leaderboard.",
-    stats: [["6", "Sample levels"], ["3", "Reward types"], ["Private", "Default ranking"]],
-    section: "Demo reward and competition policy",
+    description: "Configure account-backed earning rules, parent-reviewed in-app redemptions, completion records, and leaderboard consent.",
+    notice: "Awards are based on recorded learning events. In-app cosmetics have no cash value; completion records are non-accredited.",
+    stats: [["10", "Recorded challenges"], ["12", "Activity badges"], ["2", "In-app cosmetics"]],
+    section: "Tenant reward policy",
     fields: [["Reward trigger", "select", "Complete a lesson|Finish a practice set|Reach a weekly goal|Teacher-reviewed project"], ["Reward type", "select", "XP only|Demo coins|Badge|Certificate preview"], ["Challenge category", "select", "Learning streak|Skill practice|Project completion|Team collaboration"], ["Leaderboard scope", "select", "No public ranking|Private to learner|Guardian-approved group"], ["Parent privacy controls", "checkbox", "Require guardian approval before showing rankings"], ["Certificate rule", "select", "Participation only|Teacher-reviewed achievement|No certificate"], ["Competition review note", "textarea", "Describe fairness, safety, and accessibility considerations"]],
-    items: [["Daily practice", "Sample challenge · demo XP only.", "Enabled · sample", "challenges"], ["Study theme", "Preview reward · no monetary value.", "Demo item", "rewards"], ["Leaderboard", "Fictional names · privacy and consent required before real use.", "Illustrative", "leaderboard"]],
-    action: "Save reward policy preview",
+    items: [["Daily practice", "Progress from published, server-scored learning activity.", "Account-backed", "challenges"], ["Study theme", "In-app cosmetic unlock requiring guardian approval.", "Internal only", "rewards"], ["Leaderboard", "Chosen display name and profile photo only after guardian consent.", "Consent-gated", "leaderboard"]],
+    action: "Save tenant reward policy",
     links: [["Student challenges", "challenges"], ["Student rewards", "rewards"], ["Leaderboard preview", "leaderboard"]],
   },
   "analytics-overview": {
@@ -5210,10 +5371,10 @@ const familyCollaborationRoutes = {
   },
 };
 
-function renderFamilyRecordFields(route, details = {}, includeFiles = true) {
+function renderFamilyRecordFields(route, details = {}, includeFiles = true, curricula = []) {
   const fieldValue = (name) => escapeHtml(String(details[name] ?? ""));
   const selected = (name, value) => String(details[name] ?? "") === value ? "selected" : "";
-  const commonAttachment = includeFiles ? `<label class="mock-field"><span>Attachments · up to 5 files, 10 MB each</span><input name="files" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.gif,.webp,.mp3,.wav,.ogg,.mp4,.webm,.doc,.docx,.txt"><small class="field-hint">Files are malware-scanned before secure storage. Only the linked family and authorized educator can download them.</small></label>` : "";
+  const commonAttachment = includeFiles ? `<label class="mock-field"><span>Attachments · up to 5 files, 10 MB each</span><input name="files" type="file" multiple accept=".pdf,.csv,.xls,.xlsx,.jpg,.jpeg,.png,.gif,.webp,.mp3,.wav,.ogg,.mp4,.webm,.doc,.docx,.txt"><small class="field-hint">PDF, spreadsheet, or booklist files are malware-scanned before secure storage. Only the linked family and authorized educator can download them.</small></label>` : "";
   if (route === "family-records") return `
     <label class="mock-field"><span>Submission title</span><input name="title" maxlength="180" value="${fieldValue("title") || "Learning profile update"}" required></label>
     <label class="mock-field"><span>Age band (optional)</span><select name="ageBand"><option value="">Not provided</option>${["5–7", "8–10", "11–14", "15–17"].map((item) => `<option ${selected("ageBand", item)}>${item}</option>`).join("")}</select></label>
@@ -5224,9 +5385,20 @@ function renderFamilyRecordFields(route, details = {}, includeFiles = true) {
   if (route === "academic-year") return `
     <label class="mock-field"><span>Academic year</span><input name="academicYear" maxlength="20" placeholder="2026–27" value="${fieldValue("academicYear")}" required></label>
     <label class="mock-field"><span>Term / semester</span><input name="semester" maxlength="80" placeholder="Full year, semester 1, term 1" value="${fieldValue("semester")}" required></label>
+    ${curricula.length ? `<label class="mock-field"><span>Use an approved curriculum entry (optional)</span><select name="catalogEntry"><option value="">Custom / not listed</option>${curricula.map((entry) => {
+      const subjects = Array.isArray(entry.subjects) ? entry.subjects : [];
+      const books = subjects.flatMap((subject) => (subject.books || []).map((book) =>
+        `${subject.name}: ${book.title}${book.publisher ? ` · ${book.publisher}` : ""}${book.edition ? ` · ${book.edition}` : ""}${book.medium ? ` · Medium: ${book.medium}` : ""}`));
+      return `<option value="${escapeHtml(entry.id)}" data-board="${escapeHtml(entry.board)}" data-curriculum="${escapeHtml(entry.curriculum)}" data-grade="${escapeHtml(entry.grade)}" data-subjects="${escapeHtml(subjects.map((subject) => subject.name).join(", "))}" data-books="${escapeHtml(books.join("\n"))}" data-syllabus-url="${escapeHtml(entry.syllabus_url || entry.source_url || "")}" data-source-label="${escapeHtml(entry.source_label || "")}">${escapeHtml(`${entry.curriculum} · ${entry.board} · ${entry.grade} · ${entry.academic_year}`)}</option>`;
+    }).join("")}</select><small class="field-hint">Selecting a catalog entry fills the plan fields below. You can still edit the family plan before submission.</small></label>` : ""}
     <label class="mock-field"><span>Curriculum</span><input name="curriculum" maxlength="120" value="${fieldValue("curriculum")}" required></label>
+    <label class="mock-field"><span>Board / framework (optional)</span><input name="board" maxlength="120" value="${fieldValue("board")}"></label>
+    <label class="mock-field"><span>School (optional)</span><input name="schoolName" maxlength="120" value="${fieldValue("schoolName")}"></label>
     <label class="mock-field"><span>Grade / level</span><input name="grade" maxlength="60" value="${fieldValue("grade")}" required></label>
-    <label class="mock-field"><span>Subjects</span><input name="subjects" maxlength="300" placeholder="Mathematics, English, Science" value="${fieldValue("subjects")}" required></label>
+    <label class="mock-field"><span>Subjects</span><textarea name="subjects" rows="3" maxlength="3000" placeholder="One subject per line" required>${fieldValue("subjects")}</textarea></label>
+    <label class="mock-field"><span>Books · title, publisher, edition, medium (optional)</span><textarea name="books" rows="4" maxlength="3000" placeholder="One book per line">${fieldValue("books")}</textarea></label>
+    <label class="mock-field"><span>Official syllabus / source URL (optional)</span><input name="syllabusUrl" type="url" maxlength="500" placeholder="https://" value="${fieldValue("syllabusUrl")}"></label>
+    <label class="mock-field"><span>Source label (optional)</span><input name="sourceLabel" maxlength="160" value="${fieldValue("sourceLabel")}"></label>
     <label class="mock-field"><span>Weekly learning hours (optional)</span><input name="weeklyHours" type="number" min="1" max="60" value="${fieldValue("weeklyHours")}"></label>
     <label class="mock-field"><span>Promotion target (planning only)</span><input name="promotionTarget" maxlength="80" value="${fieldValue("promotionTarget")}"></label>
     <label class="mock-field"><span>Annual goals</span><textarea name="annualGoal" rows="3" maxlength="2000" required>${fieldValue("annualGoal")}</textarea></label>
@@ -5277,7 +5449,7 @@ function renderFamilyRecordFields(route, details = {}, includeFiles = true) {
 function familyRecordDetailsFromForm(route, formData) {
   const namesByRoute = {
     "family-records": ["ageBand", "grade", "curriculum", "learningPreference", "note"],
-    "academic-year": ["academicYear", "semester", "curriculum", "grade", "subjects", "weeklyHours", "promotionTarget", "annualGoal", "chapter", "objectives"],
+    "academic-year": ["academicYear", "semester", "curriculum", "board", "schoolName", "grade", "subjects", "books", "syllabusUrl", "sourceLabel", "weeklyHours", "promotionTarget", "annualGoal", "chapter", "objectives"],
     "learning-materials": ["format", "subject", "grade", "chapter", "source", "note"],
     "family-rewards": ["milestone", "rewardType", "note"],
     "development-library": ["format", "subject", "grade", "source", "note"],
@@ -5305,10 +5477,12 @@ function familyRecordTitleFromForm(route, formData) {
   return "";
 }
 
-function renderFamilyRecordCard(record, account, route) {
+function renderFamilyRecordCard(record, account, route, curricula = []) {
   const labels = {
-    ageBand: "Age band", grade: "Grade", curriculum: "Curriculum", learningPreference: "Learning preference",
+    ageBand: "Age band", grade: "Grade", curriculum: "Curriculum", board: "Board / framework",
+    schoolName: "School", learningPreference: "Learning preference",
     note: "Family note", academicYear: "Academic year", semester: "Term", subjects: "Subjects",
+    books: "Books", syllabusUrl: "Syllabus / source URL", sourceLabel: "Source label",
     weeklyHours: "Hours per week", promotionTarget: "Promotion target", annualGoal: "Annual goals",
     chapter: "Current topic", objectives: "Objectives", format: "Format", subject: "Subject / area",
     source: "Source", milestone: "Milestone", rewardType: "Reward idea", supportDetails: "Support needed",
@@ -5341,7 +5515,7 @@ function renderFamilyRecordCard(record, account, route) {
     : "";
   const editForm = canEdit ? `<details class="family-record-edit"><summary>Edit your draft</summary>
     <form class="mock-form" data-form="family-record-update" data-route="${escapeHtml(route)}" data-kind="${escapeHtml(record.kind)}" data-record-id="${escapeHtml(record.id)}">
-      <div class="mock-fields">${editTitle}${renderFamilyRecordFields(route, { ...record.details, title: record.title }, false)}</div>
+      <div class="mock-fields">${editTitle}${renderFamilyRecordFields(route, { ...record.details, title: record.title }, false, curricula)}</div>
       <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit" name="intent" value="draft">Save draft</button><button class="button button-primary" type="submit" name="intent" value="submit">Submit / resubmit</button><button class="secondary-button" type="button" data-action="delete-family-record" data-record-id="${escapeHtml(record.id)}">Delete draft</button></div>
     </form></details>` : "";
   const educatorRole = ["teacher", "tutor", "admin", "system"].includes(account.role);
@@ -5379,12 +5553,16 @@ async function renderFamilyCollaborationPage(route) {
   }
   app.innerHTML = renderShell('<section class="panel"><p role="status">Loading family submissions…</p></section>', title, "POSTGRESQL · SCANNED FILES · PRIVATE EDUCATOR REPLIES");
   try {
-    const [recordsData, candidateData] = await Promise.all([
+    const [recordsData, candidateData, curriculaData] = await Promise.all([
       edupilotApi.request(`/api/home-school/family-records?kind=${encodeURIComponent(config.kind)}`),
       ["parent", "student", "teacher", "tutor"].includes(account?.role)
         ? edupilotApi.request("/api/home-school/family-workspace/candidates")
         : Promise.resolve({ learners: [], educators: [] }),
+      route === "academic-year"
+        ? edupilotApi.request("/api/academy/curricula/catalog")
+        : Promise.resolve({ curricula: [] }),
     ]);
+    const approvedCurricula = curriculaData.curricula || [];
     const learners = candidateData.learners.filter((item) => item.account_approval_status === "approved");
     const educatorsByLearner = new Map();
     for (const educatorItem of candidateData.educators) {
@@ -5412,12 +5590,12 @@ async function renderFamilyCollaborationPage(route) {
             ${parent || student
               ? `<label class="mock-field"><span>${student ? "Assigned educator" : "Assigned educator (optional)"}</span><select name="assignedTo" data-family-educator ${student ? "required" : ""}><option value="">${student ? "Choose an assigned educator" : "Any educator assigned to this learner"}</option>${educatorOptions}</select><small class="field-hint">Only educators assigned to this learner’s published courses are listed.</small></label>`
               : `<input type="hidden" name="assignedTo" value="${escapeHtml(account.id)}"><p class="field-hint">Your educator account must currently be assigned to this learner’s published course.</p>`}
-            ${renderFamilyRecordFields(route)}
+            ${renderFamilyRecordFields(route, {}, true, approvedCurricula)}
           </div>
           <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit" name="intent" value="draft">Save draft</button><button class="button button-primary" type="submit" name="intent" value="submit">Submit for review ${icon("arrow")}</button></div>
         </form></section>` : `<section class="panel"><h2>No approved linked learners</h2><p>Complete parent/student account approval and link an approved learner before submitting records.</p><a class="secondary-button" href="#family-setup">Open family setup ${icon("arrow")}</a></section>`;
     }
-    const rows = recordsData.records.map((record) => renderFamilyRecordCard(record, account, route)).join("");
+    const rows = recordsData.records.map((record) => renderFamilyRecordCard(record, account, route, approvedCurricula)).join("");
     const educatorNote = educator
       ? `<div class="sample-banner">${icon("shield")}<span>Only submissions assigned to you or to educators assigned to these learners are shown. Parent replies and educator feedback are saved in the thread; uploaded files are malware-scanned and access-controlled.</span></div>`
       : `<div class="sample-banner">${icon("shield")}<span>Submissions are private to your linked family and the assigned educator team. Academic plans are planning records, reward requests do not create monetary value, and profile notes do not change verified account details.</span></div>`;
@@ -6612,7 +6790,22 @@ async function renderAccountServicePage(route) {
   try {
     let content = "";
     if (route === "family-setup") {
-      const { learners } = await edupilotApi.request("/api/family/learners");
+      const [{ learners }, { curricula }] = await Promise.all([
+        edupilotApi.request("/api/family/learners"),
+        edupilotApi.request("/api/academy/curricula/catalog"),
+      ]);
+      const academicSetupFields = curricula.length
+        ? `<label class="mock-field"><span>Approved board / class pathway</span><select name="curriculumEntryId" required><option value="">Choose an approved curriculum</option>${curricula.map((entry) => `<option value="${escapeHtml(entry.id)}" data-board="${escapeHtml(entry.board)}" data-curriculum="${escapeHtml(entry.curriculum)}" data-grade="${escapeHtml(entry.grade)}" data-academic-year="${escapeHtml(entry.academic_year)}">${escapeHtml(entry.board)} · ${escapeHtml(entry.curriculum)} · Class ${escapeHtml(entry.grade)} · ${escapeHtml(entry.academic_year)}</option>`).join("")}</select></label>
+          <div class="mock-field"><span>Selected subjects</span>${curricula.map((entry) => {
+    const subjects = Array.isArray(entry.subjects)
+      ? entry.subjects.map((subject) => typeof subject === "string" ? subject : subject?.subject || subject?.name).filter(Boolean)
+      : [];
+    return `<fieldset class="catalog-subject-group" data-curriculum-entry-id="${escapeHtml(entry.id)}" hidden><legend>${escapeHtml(entry.board)} · Class ${escapeHtml(entry.grade)}</legend>${subjects.map((subject) => `<label class="mock-check"><input type="checkbox" name="selectedSubjects" value="${escapeHtml(subject)}"><span>${escapeHtml(subject)}</span></label>`).join("")}</fieldset>`;
+  }).join("")}</div>`
+        : `<label class="mock-field"><span>Board / pathway</span><input name="board" maxlength="120" placeholder="e.g. Sindh Board" required></label>
+          <label class="mock-field"><span>Curriculum / stream</span><input name="curriculum" maxlength="120" placeholder="e.g. Local, Cambridge, IB" required></label>
+          <label class="mock-field"><span>Class / grade</span><input name="grade" maxlength="40" required></label>
+          <label class="mock-field"><span>Selected subjects</span><textarea name="subjects" maxlength="1600" rows="2" placeholder="Separate subjects with commas" required></textarea></label>`;
       const rows = learners.map((learner) => {
         const statusLabels = {
           approved: "Active",
@@ -6623,26 +6816,52 @@ async function renderAccountServicePage(route) {
           rejected: "Not approved",
         };
         const status = learner.account_approval_status || "approved";
+        const studentProfile = learner.profile;
+        const academicProfile = studentProfile?.academicProfile;
+        const academicSubjects = Array.isArray(academicProfile?.subjects)
+          ? academicProfile.subjects.join(", ")
+          : String(academicProfile?.subjects || "Not provided");
+        const certificates = Array.isArray(learner.certificates) ? learner.certificates : [];
         return `<article class="spec-record">
           <span class="spec-record-mark">${icon("users")}</span>
           <span class="spec-record-copy"><strong>${escapeHtml(learner.learner_name)}</strong><small>${escapeHtml(learner.learner_email)} · ${escapeHtml(learner.relationship)} · Linked ${new Date(learner.created_at).toLocaleString()}</small></span>
           <span class="status-chip ${status === "approved" ? "status-complete" : status === "rejected" ? "status-locked" : "status-progress"}">${statusLabels[status] || "Setup required"}</span>
           <button class="secondary-button" type="button" data-action="unlink-family-learner" data-learner-id="${escapeHtml(learner.learner_id)}">Unlink</button>
+          <div class="learner-private-profile">
+            ${learner.has_profile_photo ? `<img src="/api/family/learners/${encodeURIComponent(learner.learner_id)}/profile-photo" alt="${escapeHtml(learner.learner_name)} profile photo">` : ""}
+            <p><strong>Date of birth:</strong> ${escapeHtml(studentProfile?.dateOfBirth || "Not provided")} · <strong>Age:</strong> ${studentProfile?.age == null ? "—" : escapeHtml(String(studentProfile.age))}</p>
+            <p><strong>Education (parent-provided):</strong> ${academicProfile ? `${escapeHtml(academicProfile.board)} · ${escapeHtml(academicProfile.curriculum)} · Class ${escapeHtml(academicProfile.grade)} · ${escapeHtml(academicSubjects)}` : "Not provided"}</p>
+            <p><strong>Certificate files:</strong> ${certificates.map((certificate) => `<a href="${escapeHtml(certificate.downloadUrl)}">${escapeHtml(certificate.title)}</a> · ${escapeHtml(certificate.issuingOrganization || "Issuer not listed")} · ${escapeHtml(certificate.issueDate || "Issue date not listed")}`).join(" · ") || "None"}</p>
+          </div>
         </article>`;
       }).join("");
       content = `<div class="sample-banner">${icon("shield")}<span>Student accounts need email verification, profile completion, phone verification, and administrator approval before learning features unlock. Guardian consent is recorded, but legal identity or guardianship is not independently verified.</span></div>
         <section class="panel">${cardHeader(`Linked learner accounts · ${learners.length}`)}<div class="spec-record-list">${rows || '<p class="empty-state">No learner accounts are linked to your family yet.</p>'}</div></section>
-        <section class="panel">${cardHeader("Create and link a learner account")}<p class="report-copy">Set the learner's email and initial password. They must verify their email, sign in to complete their profile and phone verification, then wait for administrator approval.</p>
+        <section class="panel">${cardHeader("Create and link a learner account")}<p class="report-copy">Set the learner's email and initial password. They must verify their email, sign in to complete their profile and phone verification, then wait for administrator approval. Age is calculated from date of birth. School name is not collected.</p>
+        <p class="field-hint">${curricula.length ? "Choose an approved board/class catalog and then select the learner's subjects." : "No board catalog entries are approved yet. Enter the learner's current pathway and subjects; these details will be marked parent-provided and unverified."}</p>
         <form class="mock-form" data-form="family-link"><div class="mock-fields">
           <label class="mock-field"><span>Learner name</span><input name="name" maxlength="100" autocomplete="name" required></label>
           <label class="mock-field"><span>Learner email / sign-in</span><input name="email" type="email" maxlength="254" autocomplete="email" required></label>
           <label class="mock-field"><span>Initial password</span><input name="password" type="password" minlength="8" autocomplete="new-password" required></label>
           <label class="mock-field"><span>Your relationship</span><select name="relationship" required><option value="">Choose relationship</option><option>Parent</option><option>Legal guardian</option><option>Caregiver</option></select></label>
+          <label class="mock-field"><span>Date of birth</span><input name="dateOfBirth" type="date" max="${new Date().toISOString().slice(0, 10)}" required><small>Age is calculated automatically and is never manually entered.</small></label>
+          <label class="mock-field"><span>Profile photo (optional)</span><input name="profilePhoto" type="file" accept=".jpg,.jpeg,.png,image/jpeg,image/png"><small>JPG or PNG, up to 10 MB. Private by default.</small></label>
+          ${academicSetupFields}
+          ${curricula.length ? "" : '<label class="mock-field"><span>Academic year (optional)</span><input name="academicYear" maxlength="20" placeholder="e.g. 2025-26"></label>'}
+          <label class="mock-field"><span>Certificate files (optional)</span><input name="certificateFiles" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"><small>Up to five PDF/JPG/PNG files, 10 MB each. File names are used as titles; the title field below overrides the first one.</small></label>
+          <label class="mock-field"><span>First certificate title (optional)</span><input name="certificateTitle" maxlength="120"></label>
+          <label class="mock-field"><span>Issuing organization (optional)</span><input name="certificateIssuer" maxlength="120"></label>
+          <label class="mock-field"><span>Certificate issue date (optional)</span><input name="certificateIssueDate" type="date" max="${new Date().toISOString().slice(0, 10)}"></label>
+          <label class="mock-field"><span>Leaderboard display name (required only if sharing)</span><input name="leaderboardDisplayName" maxlength="40" placeholder="A chosen name, not the student's email"></label>
+          <label class="mock-check"><input type="checkbox" name="leaderboardOptIn"><span>I consent to show this display name, profile photo, XP and rank to all signed-in EduPilot users. I can withdraw this consent at any time.</span></label>
           <label class="mock-check"><input type="checkbox" name="guardianConsent" required><span>I confirm I am authorized to create and manage this learner account.</span></label>
         </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Create learner and link account</button></div></form></section>`;
     } else if (route === "account-profile") {
       const { user, profile } = await edupilotApi.request("/api/auth/profile");
       const educator = ["teacher", "tutor"].includes(user.primary_role);
+      const studentProfileData = user.primary_role === "student"
+        ? await edupilotApi.request("/api/student/profile")
+        : null;
       const mfaSetup = sessionStorage.getItem("edupilotMfaSetup");
       content = `<section class="panel">${cardHeader("Personal account")}<form class="mock-form" data-form="account-profile"><div class="mock-fields">
         <label class="mock-field"><span>Display name</span><input name="name" maxlength="100" value="${escapeHtml(user.name)}" required></label>
@@ -6657,6 +6876,9 @@ async function renderAccountServicePage(route) {
       <section class="panel">${cardHeader("Account security", '<span class="subtle-label">LOCAL SERVER · POSTGRESQL · TOTP MFA</span>')}
         ${mfaSetup ? `<div class="adaptive-profile-grid"><div><p class="report-copy">Scan this QR code in an authenticator app, then enter its 6-digit code to enable MFA.</p><img src="${mfaSetup}" alt="TOTP QR setup" style="width:180px;height:180px"></div><form class="mock-form" data-form="enable-mfa"><div class="mock-fields"><label class="mock-field"><span>Authenticator code</span><input name="mfaCode" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="button button-primary" type="submit">Enable MFA</button></div></form></div>` : user.mfa_enabled ? '<p class="report-copy">Multi-factor authentication is enabled for this account.</p><span class="status-chip status-complete">MFA enabled</span>' : `<p class="report-copy">Protect your account with an authenticator app.</p><button class="secondary-button" type="button" data-action="setup-mfa">${icon("shield")} Set up MFA</button>`}
         <div class="spec-record-actions"><a class="secondary-button" href="#${user.primary_role === "student" ? "student-forgot" : user.primary_role === "parent" ? "parent-forgot" : ["teacher", "tutor"].includes(user.primary_role) ? `${user.role}-forgot` : "admin-forgot"}">Reset password</a></div></section>`;
+      if (studentProfileData) {
+        content += renderPrivateStudentProfile(studentProfileData.profile, studentProfileData.certificates);
+      }
     } else if (route === "notifications") {
       const { notifications } = await edupilotApi.request("/api/notifications");
       const unread = notifications.filter((item) => !item.read_at).length;
@@ -6690,6 +6912,22 @@ async function renderAccountServicePage(route) {
   }
 }
 
+function renderPrivateStudentProfile(profile = {}, certificates = []) {
+  const academic = profile.academicProfile || {};
+  const subjectList = Array.isArray(academic.subjects) ? academic.subjects.join(", ") : "Not provided";
+  const certificateList = certificates.map((certificate) => `<a href="${escapeHtml(certificate.downloadUrl)}">${escapeHtml(certificate.title)}</a> · ${escapeHtml(certificate.issuing_organization || "Issuer not listed")} · ${escapeHtml(certificate.issue_date || "Issue date not listed")}`).join("<br>");
+  return `<section class="panel">${cardHeader("Your learner profile")}
+    <div class="learner-private-profile">
+      ${profile.hasProfilePhoto ? `<img src="/api/student/profile/photo" alt="Your profile photo">` : ""}
+      <p><strong>Date of birth:</strong> ${escapeHtml(profile.dateOfBirth || "Not provided")} · <strong>Age:</strong> ${profile.age == null ? "—" : escapeHtml(String(profile.age))}</p>
+      <p><strong>Board / pathway:</strong> ${escapeHtml(academic.board || "Not provided")} · <strong>Curriculum:</strong> ${escapeHtml(academic.curriculum || "Not provided")} · <strong>Class / grade:</strong> ${escapeHtml(academic.grade || "Not provided")}</p>
+      <p><strong>Academic year:</strong> ${escapeHtml(academic.academicYear || "Not provided")} · <strong>Subjects:</strong> ${escapeHtml(subjectList)}</p>
+      <p><strong>Certificates:</strong> ${certificateList || "None uploaded"}</p>
+      <p class="field-hint">Date of birth and certificate files are private to you, your linked parent/guardian, and authorized reviewers. Leaderboard sharing reveals only the consented display name, photo, XP and rank to signed-in EduPilot users.</p>
+    </div>
+  </section>`;
+}
+
 async function handleAccountServiceForm(form) {
   const formType = form.dataset.form;
   if (!["family-link", "account-profile", "support-request", "support-response"].includes(formType)) return false;
@@ -6700,16 +6938,46 @@ async function handleAccountServiceForm(form) {
   if (feedback) feedback.textContent = "Saving…";
   try {
     if (formType === "family-link") {
-      const data = await edupilotApi.request("/api/family/learners", {
-        method: "POST",
-        body: JSON.stringify({
-          name: String(values.get("name") || "").trim(),
-          email: String(values.get("email") || "").trim(),
-          password: String(values.get("password") || ""),
-          relationship: String(values.get("relationship") || ""),
-          guardianConsent: values.has("guardianConsent"),
-        }),
-      });
+      const photo = values.get("profilePhoto");
+      const certificates = values.getAll("certificateFiles").filter((file) => file instanceof File && file.name);
+      if (certificates.length > 5) throw new Error("Attach no more than five certificate files.");
+      if ([photo, ...certificates].some((file) => file instanceof File && file.size > 10 * 1024 * 1024)) {
+        throw new Error("Each photo or certificate must be no larger than 10 MB.");
+      }
+      if (!certificates.length && (
+        String(values.get("certificateTitle") || "").trim()
+        || String(values.get("certificateIssuer") || "").trim()
+        || String(values.get("certificateIssueDate") || "").trim()
+      )) {
+        throw new Error("Certificate details require at least one certificate file.");
+      }
+      if (values.has("leaderboardOptIn") && String(values.get("leaderboardDisplayName") || "").trim().length < 2) {
+        throw new Error("Choose a leaderboard display name before enabling sharing.");
+      }
+      values.set("name", String(values.get("name") || "").trim());
+      values.set("email", String(values.get("email") || "").trim());
+      values.set("relationship", String(values.get("relationship") || ""));
+      const curriculumSelector = form.querySelector('select[name="curriculumEntryId"]');
+      if (curriculumSelector) {
+        const selectedOption = curriculumSelector.selectedOptions[0];
+        values.set("board", selectedOption?.dataset.board || "");
+        values.set("curriculum", selectedOption?.dataset.curriculum || "");
+        values.set("grade", selectedOption?.dataset.grade || "");
+        values.set("academicYear", selectedOption?.dataset.academicYear || "");
+        values.set("subjects", values.getAll("selectedSubjects").join(","));
+      } else {
+        values.set("board", String(values.get("board") || "").trim());
+        values.set("curriculum", String(values.get("curriculum") || "").trim());
+        values.set("grade", String(values.get("grade") || "").trim());
+        values.set("academicYear", String(values.get("academicYear") || "").trim());
+        values.set("subjects", String(values.get("subjects") || "").trim());
+      }
+      values.set("certificateTitle", String(values.get("certificateTitle") || "").trim());
+      values.set("certificateIssuer", String(values.get("certificateIssuer") || "").trim());
+      values.set("leaderboardDisplayName", String(values.get("leaderboardDisplayName") || "").trim());
+      values.set("leaderboardOptIn", values.has("leaderboardOptIn") ? "true" : "false");
+      values.set("guardianConsent", values.has("guardianConsent") ? "true" : "false");
+      const data = await edupilotApi.request("/api/family/learners", { method: "POST", body: values });
       renderFamilyAccountEmailVerificationStep(form, data);
       return true;
     } else if (formType === "account-profile") {
@@ -6784,6 +7052,11 @@ async function renderEducatorApplicationsPage() {
     ]);
     const familyRows = familyApplications.map((application) => {
       const profile = application.profile || {};
+      const academicProfile = profile.academicProfile || {};
+      const studentSubjects = Array.isArray(academicProfile.subjects)
+        ? academicProfile.subjects.join(", ")
+        : String(academicProfile.subjects || "Not provided");
+      const certificates = Array.isArray(application.certificates) ? application.certificates : [];
       const actions = application.status === "pending_review"
         ? `<form class="mock-form educator-review-form" data-form="account-review" data-application-id="${escapeHtml(application.id)}">
             <label class="mock-field"><span>Decision</span><select name="status"><option value="approved">Approve account</option><option value="rejected">Reject application</option></select></label>
@@ -6799,7 +7072,11 @@ async function renderEducatorApplicationsPage() {
           <p><strong>Display name:</strong> ${escapeHtml(profile.displayName || application.name)}</p>
           <p><strong>City / timezone:</strong> ${escapeHtml(profile.city || "Not provided")} · ${escapeHtml(profile.timezone || "Not provided")}</p>
           <p><strong>Preferred language:</strong> ${escapeHtml(profile.preferredLanguage || "Not provided")}</p>
-          ${application.role === "student" ? `<p><strong>Grade:</strong> ${escapeHtml(profile.gradeLevel || "Not provided")}</p><p><strong>School:</strong> ${escapeHtml(profile.schoolName || "Not provided")}</p>
+          ${application.role === "student" ? `<p><strong>Date of birth / age:</strong> ${escapeHtml(profile.dateOfBirth || "Not provided")} · ${profile.age == null ? "Age unavailable" : `${escapeHtml(String(profile.age))} years`}</p>
+            <p><strong>Education:</strong> ${escapeHtml(academicProfile.board || "Not provided")} · ${escapeHtml(academicProfile.curriculum || "Not provided")} · Class ${escapeHtml(academicProfile.grade || profile.gradeLevel || "Not provided")}</p>
+            <p><strong>Subjects:</strong> ${escapeHtml(studentSubjects)} · ${academicProfile.source === "approved-catalog" ? "Approved catalog entry" : "Parent-provided, unverified"}</p>
+            ${application.has_profile_photo ? `<a class="secondary-button" href="/api/account-applications/${encodeURIComponent(application.id)}/student-profile-photo">Review student profile photo</a>` : ""}
+            ${certificates.map((certificate) => `<a class="secondary-button" href="/api/student-profile-certificates/${encodeURIComponent(certificate.id)}">Review certificate · ${escapeHtml(certificate.title)}</a>`).join("")}
             <p><strong>Parent/guardian:</strong> ${escapeHtml(application.guardian_name || "Not provided")} · ${escapeHtml(application.guardian_email || "")}</p>
             <p><strong>Relationship:</strong> ${escapeHtml(application.relationship || "Not provided")} · Consent recorded ${application.guardian_consent_recorded_at ? "yes" : "no"}</p>` : ""}
           <p><strong>Applied:</strong> ${new Date(application.created_at).toLocaleString()}</p>
@@ -6990,8 +7267,7 @@ function renderFamilyAccountOnboardingPage() {
             <label class="mock-field"><span>City / region</span><input name="city" maxlength="120" value="${escapeHtml(profile.city || "")}" required></label>
             <label class="mock-field"><span>Timezone</span><input name="timezone" maxlength="80" placeholder="e.g. Asia/Karachi" value="${escapeHtml(profile.timezone || "")}" required></label>
             <label class="mock-field"><span>Preferred language</span><select name="preferredLanguage" required>${["English", "Urdu"].map((language) => `<option ${profile.preferredLanguage === language ? "selected" : ""}>${language}</option>`).join("")}</select></label>
-            ${isStudent ? `<label class="mock-field"><span>Grade / year level</span><input name="gradeLevel" maxlength="40" value="${escapeHtml(profile.gradeLevel || "")}" required></label>
-              <label class="mock-field"><span>School (optional)</span><input name="schoolName" maxlength="160" value="${escapeHtml(profile.schoolName || "")}"></label>` : ""}
+            ${isStudent ? `<label class="mock-field"><span>Grade / year level</span><input name="gradeLevel" maxlength="40" value="${escapeHtml(profile.gradeLevel || "")}" required></label>` : ""}
             <label class="mock-check"><input type="checkbox" name="phoneConsent" required><span>I am authorized to receive the verification code at this phone number.</span></label>
             <label class="mock-check"><input type="checkbox" name="profileConfirmed" required><span>I confirm these account profile details are accurate.</span></label>
           </div>
@@ -7292,6 +7568,8 @@ function academyStatusChip(status) {
     published: "status-complete",
     active: "status-complete",
     in_review: "status-progress",
+    pending_review: "status-progress",
+    revision_requested: "status-progress",
     draft: "status-locked",
     rejected: "status-locked",
     withdrawn: "status-locked",
@@ -7364,11 +7642,54 @@ async function renderAcademyOperationsPage(route) {
           <div class="schoolwork-record-list">${submitted.map((item) => renderSchoolworkItem(item, role)).join("") || '<p class="empty-state">No submitted assignment work is waiting for review.</p>'}</div></section>
         <section class="panel"><h2>Objective assessment attempts</h2><p>${reviews.reviews.length} attempts are waiting for an educator decision.</p><a class="button button-primary" href="#marking-queue">Open assessment marking queue ${icon("arrow")}</a></section>`;
     } else if (route === "curriculum-catalog") {
-      const [data, reviewersData] = await Promise.all([
+      const [data, reviewersData, curriculumData] = await Promise.all([
         edupilotApi.request("/api/academy/curriculum-objectives"),
         edupilotApi.request("/api/academy/operations/reviewers"),
+        ["content", "admin", "system"].includes(role)
+          ? edupilotApi.request("/api/academy/curricula")
+          : Promise.resolve({ curricula: [] }),
       ]);
       const reviewers = reviewersData.reviewers.filter((reviewer) => String(reviewer.id) !== String(userId));
+      const canManageCurricula = ["content", "admin", "system"].includes(role);
+      const curriculumRecords = curriculumData.curricula.map((entry) => {
+        const subjects = (entry.subjects || []).map((subject) => {
+          const books = (subject.books || []).map((book) => {
+            const details = `${book.title}${book.publisher ? ` · ${book.publisher}` : ""}${book.edition ? ` · ${book.edition}` : ""}${book.isbn ? ` · ISBN ${book.isbn}` : ""}${book.medium ? ` · Medium: ${book.medium}` : ""}`;
+            return `<li>${escapeHtml(details)}${book.sourceUrl ? ` · <a href="${escapeHtml(book.sourceUrl)}" target="_blank" rel="noopener noreferrer">book source ↗</a>` : ""}</li>`;
+          });
+          return `<li><strong>${escapeHtml(subject.name)}</strong>${subject.sourceUrl ? ` · <a href="${escapeHtml(subject.sourceUrl)}" target="_blank" rel="noopener noreferrer">official subject details ↗</a>` : ""}${books.length ? `<ul>${books.join("")}</ul>` : ""}</li>`;
+        }).join("");
+        const independentReviewer = canManageCurricula && String(entry.created_by) !== String(userId)
+          && ["pending_review", "revision_requested"].includes(entry.status)
+          ? `<label class="mock-field"><span>Review note</span><textarea id="curriculum-review-note-${escapeHtml(entry.id)}" rows="2" maxlength="2000" required></textarea></label>
+            <div class="spec-record-actions"><button class="secondary-button" type="button" data-action="review-curriculum-catalog" data-item-id="${escapeHtml(entry.id)}" data-decision="approve">Approve for family plans</button><button class="secondary-button" type="button" data-action="review-curriculum-catalog" data-item-id="${escapeHtml(entry.id)}" data-decision="request_changes">Request changes</button><button class="secondary-button" type="button" data-action="review-curriculum-catalog" data-item-id="${escapeHtml(entry.id)}" data-decision="reject">Reject</button></div>`
+          : "";
+        return `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(entry.board)} · ${escapeHtml(entry.grade)} · ${escapeHtml(entry.academic_year)}</span><h3>${escapeHtml(entry.curriculum)}</h3></div>${academyStatusChip(entry.status)}</div>
+          <ul>${subjects}</ul>
+          ${entry.syllabus_url ? `<p><a href="${escapeHtml(entry.syllabus_url)}" target="_blank" rel="noopener noreferrer">Open syllabus source ↗</a></p>` : ""}
+          ${entry.source_url ? `<p><a href="${escapeHtml(entry.source_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(entry.source_label || "Open official source")} ↗</a></p>` : ""}
+          ${entry.source_upload_id ? `<p><a href="/api/academy/curricula/${encodeURIComponent(entry.id)}/source" target="_blank" rel="noopener noreferrer">Download scanned source file ↗</a></p>` : ""}
+          <p class="field-hint">Uploaded by ${escapeHtml(entry.author_name)}${entry.reviewer_name ? ` · reviewed by ${escapeHtml(entry.reviewer_name)}` : ""}${entry.reviewer_note ? ` · ${escapeHtml(entry.reviewer_note)}` : ""}</p>
+          ${independentReviewer}</article>`;
+      }).join("");
+      const curriculumImportForm = canManageCurricula ? `<section class="panel"><h2>Import curriculum and booklist data</h2>
+        <p>Upload one subject/book per row. CSV and XLSX use the same columns; text-based PDFs need a table with Subject and Book/Title columns. PDF uploads also need board, curriculum, grade, and academic year below. Uploads are malware-scanned, retained as private reviewer evidence, and all extracted records start pending independent review.</p>
+        <details><summary>CSV / XLSX columns</summary><p class="field-hint">Required: board, curriculum, grade, academicYear, subject. Optional: bookTitle, publisher, edition, isbn, medium, bookUrl, subjectUrl, syllabusUrl, sourceLabel, sourceUrl. Links must use HTTPS. Use the same syllabus/source values on rows in one grade entry.</p>
+        <pre>board,curriculum,grade,academicYear,subject,bookTitle,publisher,edition,isbn,medium,bookUrl,subjectUrl,syllabusUrl,sourceLabel,sourceUrl</pre></details>
+        <form class="mock-form" data-form="curriculum-catalog-import">
+        <label class="mock-field"><span>Board / framework · PDF metadata</span><input name="board" maxlength="120"></label>
+        <label class="mock-field"><span>Curriculum · PDF metadata</span><input name="curriculum" maxlength="160"></label>
+        <label class="mock-field"><span>Grade · PDF metadata</span><input name="grade" maxlength="60"></label>
+        <label class="mock-field"><span>Academic year · PDF metadata</span><input name="academicYear" maxlength="20"></label>
+        <label class="mock-field"><span>HTTPS source URL · PDF metadata</span><input name="sourceUrl" type="url" placeholder="https://..."></label>
+        <label class="mock-field"><span>Source label</span><input name="sourceLabel" maxlength="160"></label>
+        <label class="mock-field"><span>Syllabus URL</span><input name="syllabusUrl" type="url" placeholder="https://..."></label>
+        <label class="mock-field"><span>CSV, XLSX, or text PDF · up to 10 MB</span><input name="file" type="file" accept=".csv,.xlsx,.pdf,text/csv,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required></label>
+        <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Import for independent review</button></div></form></section>` : "";
+      const curriculumSection = `<section class="panel"><h2>Structured curricula, subjects, and books</h2>
+        <p>Approved entries appear in parent academic plans. This tenant catalog is not an official board endorsement. Verify sources and book editions before approval.</p>
+        ${canManageCurricula ? '<section class="panel"><h3>Import official STBB catalog</h3><p>Fetches current book titles and medium from the official portal for ECCE/Kachi through Class XII. The portal does not identify subjects or academic years consistently; those fields will be marked accordingly. Nothing is published until reviewed.</p><p class="mock-feedback" id="stbb-sync-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="button" data-action="sync-stbb-catalog">Fetch STBB catalog for review</button></section>' : ""}
+        ${curriculumImportForm}<div class="spec-record-list">${curriculumRecords || '<p class="empty-state">No structured curriculum entries have been uploaded for this tenant.</p>'}</div></section>`;
       const records = data.objectives.map((record) => `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(record.board)} · ${escapeHtml(record.grade)} · ${escapeHtml(record.subject)}</span><h2>${escapeHtml(record.topic || "Learning objective")}</h2></div>${academyStatusChip(record.status)}</div>
         <p>${escapeHtml(record.objective)}</p><p class="field-hint">Created by ${escapeHtml(record.author_name)}${record.reviewer_name ? ` · reviewer ${escapeHtml(record.reviewer_name)}` : ""}${record.reviewer_note ? ` · note: ${escapeHtml(record.reviewer_note)}` : ""}</p>
         ${record.status === "approved" ? '<p class="field-hint">Approved in this tenant’s review workflow; this is not an external board accreditation.</p>' : ""}
@@ -7380,7 +7701,7 @@ async function renderAcademyOperationsPage(route) {
         <label class="mock-field"><span>Subject</span><input name="subject" maxlength="120" required></label>
         <label class="mock-field"><span>Topic / chapter</span><input name="topic" maxlength="180"></label>
         <label class="mock-field"><span>Objective</span><textarea name="objective" rows="3" maxlength="1000" required></textarea></label>`, "Save objective draft");
-      content = `<section class="panel"><h2>Add curriculum objective</h2><p>New objectives start as drafts and must be reviewed before questions can reference them. Approval is an internal workflow, not official curriculum endorsement.</p>${createForm}</section>${records || '<section class="panel"><p class="empty-state">No curriculum objectives recorded for this tenant.</p></section>'}`;
+      content = `${curriculumSection}<section class="panel"><h2>Add curriculum objective</h2><p>New objectives start as drafts and must be reviewed before questions can reference them. Approval is an internal workflow, not official curriculum endorsement.</p>${createForm}</section>${records || '<section class="panel"><p class="empty-state">No curriculum objectives recorded for this tenant.</p></section>'}`;
     } else if (route === "question-bank" || route === "question-editor") {
       const [data, objectivesData, reviewersData] = await Promise.all([
         edupilotApi.request("/api/academy/questions"),
@@ -7703,11 +8024,16 @@ function render() {
     document.body.classList.remove("menu-open");
     app.innerHTML = renderAuth(route);
     if (route === "signup") sessionStorage.removeItem("edupilotPendingEducatorApplication");
+    if (route === "admin-signup") void loadAdminOnboardingMode();
     if (route === "splash") void loadPublicHomeCatalog();
     return;
   }
   if (["family-setup", "account-profile", "notifications", "support"].includes(route)) {
     void renderAccountServicePage(route);
+    return;
+  }
+  if (route === "leaderboard" && account && account.role !== "student") {
+    void renderSignedInStudentLeaderboard();
     return;
   }
   if (route === "educator-applications") {
@@ -7839,7 +8165,7 @@ function render() {
   }
   if (route === "gamification-admin") {
     const screen = specScreenByRoute[route];
-    app.innerHTML = renderShell(renderGamificationPolicyPage(), screen?.title ?? "Reward policy", "GAMIFICATION RULES · ACCOUNT-SAVED DEMO");
+    app.innerHTML = renderShell(renderGamificationPolicyPage(), screen?.title ?? "Reward policy", "TENANT REWARD POLICY · VERIFIED ACTIVITY");
     return;
   }
   if (route === "adaptive-profile") {
@@ -8036,6 +8362,27 @@ document.addEventListener("click", async (event) => {
   }
   const actionButton = event.target.closest("[data-action], [data-home-action], [data-parent-action], [data-homeops-action]");
   const action = actionButton?.dataset.action;
+  if (action === "load-admin-onboarding") {
+    await loadAdminOnboardingMode();
+    return;
+  }
+  if (action === "resend-super-admin-bootstrap-code") {
+    const form = actionButton.closest('form[data-form="super-admin-bootstrap-verify"]');
+    if (!form) return;
+    actionButton.disabled = true;
+    try {
+      const data = await edupilotApi.request(
+        `/api/auth/super-admin-bootstrap/${encodeURIComponent(form.dataset.applicationId)}/resend`,
+        { method: "POST", body: "{}" },
+      );
+      showDemoToast(data.message);
+    } catch (error) {
+      showDemoToast(error.message);
+    } finally {
+      actionButton.disabled = false;
+    }
+    return;
+  }
   if (action === "delete-family-record") {
     if (!window.confirm("Delete this draft? The draft will be removed from the workspace.")) return;
     try {
@@ -8095,6 +8442,50 @@ document.addEventListener("click", async (event) => {
     } catch (error) {
       showDemoToast(`Unable to save content review: ${error.message}`);
       if (actionButton) actionButton.disabled = false;
+    }
+    return;
+  }
+  if (action === "review-curriculum-catalog") {
+    const itemId = actionButton?.dataset.itemId;
+    const decision = actionButton?.dataset.decision;
+    if (!itemId || !["approve", "request_changes", "reject"].includes(decision)) return;
+    const note = document.getElementById(`curriculum-review-note-${itemId}`);
+    const feedback = actionButton.closest(".panel")?.querySelector(".mock-feedback");
+    const reviewerNote = String(note?.value || "").trim();
+    if (!reviewerNote) {
+      if (note) note.focus();
+      return;
+    }
+    if (decision === "approve" && !window.confirm("Approve this source-checked curriculum entry for family planning use? This is not official board endorsement.")) return;
+    actionButton.disabled = true;
+    try {
+      await edupilotApi.request(`/api/academy/curricula/${encodeURIComponent(itemId)}/review`, {
+        method: "POST",
+        body: JSON.stringify({ decision, reviewerNote }),
+      });
+      await renderAcademyOperationsPage("curriculum-catalog");
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      else showDemoToast(`Unable to review curriculum entry: ${error.message}`);
+      actionButton.disabled = false;
+    }
+    return;
+  }
+  if (action === "sync-stbb-catalog") {
+    if (!window.confirm("Fetch current STBB class and book metadata from its official portal and save it as private review drafts? Nothing will be published automatically.")) return;
+    const feedback = document.getElementById("stbb-sync-feedback");
+    actionButton.disabled = true;
+    if (feedback) feedback.textContent = "Fetching official STBB class pages…";
+    try {
+      const result = await edupilotApi.request("/api/academy/curricula/sync-stbb", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      if (feedback) feedback.textContent = result.message;
+      await renderAcademyOperationsPage("curriculum-catalog");
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      actionButton.disabled = false;
     }
     return;
   }
@@ -9042,15 +9433,20 @@ document.addEventListener("click", async (event) => {
     if (!isServerStudentRewardsEnabled() || !reward) return;
     const redeemed = studentRewardSnapshot.redeemedRewards.includes(reward.id);
     try {
-      applyStudentRewardSnapshot(await edupilotApi.request(
+      const result = await edupilotApi.request(
         redeemed ? "/api/student-rewards/active-unlock" : "/api/student-rewards/redemptions",
         {
           method: redeemed ? "PUT" : "POST",
           body: JSON.stringify({ rewardId: reward.id }),
         },
-      ));
+      );
+      applyStudentRewardSnapshot(redeemed ? result : result.snapshot);
       render();
-      showDemoToast(redeemed ? `${reward.title} activated.` : `${reward.title} unlocked.`);
+      showDemoToast(redeemed
+        ? `${reward.title} activated.`
+        : result.redemption?.status === "pending_parent"
+          ? `${reward.title} request sent to your parent or guardian.`
+          : `${reward.title} unlocked.`);
     } catch (error) {
       showDemoToast(`Unable to update in-app reward: ${error.message}`);
     }
@@ -9624,6 +10020,36 @@ async function handlePublicSiteForm(form) {
   }
 }
 
+document.addEventListener("change", (event) => {
+  const familyCurriculumSelector = event.target.closest('select[name="curriculumEntryId"]');
+  if (familyCurriculumSelector) {
+    const form = familyCurriculumSelector.closest("form");
+    const entryId = familyCurriculumSelector.value;
+    for (const group of form.querySelectorAll(".catalog-subject-group")) {
+      group.hidden = group.dataset.curriculumEntryId !== entryId;
+      for (const checkbox of group.querySelectorAll('input[name="selectedSubjects"]')) checkbox.checked = false;
+    }
+    return;
+  }
+  const selector = event.target.closest('select[name="catalogEntry"]');
+  const form = selector?.closest("form");
+  const option = selector?.selectedOptions?.[0];
+  if (!form || !option?.value) return;
+  for (const [field, attribute] of [
+    ["board", "board"],
+    ["curriculum", "curriculum"],
+    ["grade", "grade"],
+    ["subjects", "subjects"],
+    ["books", "books"],
+    ["syllabusUrl", "syllabusUrl"],
+    ["sourceLabel", "sourceLabel"],
+  ]) {
+    const input = form.querySelector(`[name="${field}"]`);
+    const value = option.dataset[attribute] || "";
+    if (input && value) input.value = value;
+  }
+});
+
 document.addEventListener("submit", async (event) => {
   const form = event.target.closest("[data-form]");
   if (!form) return;
@@ -9634,6 +10060,7 @@ document.addEventListener("submit", async (event) => {
     return;
   }
   if (form.dataset.form === "leaderboard-consent") {
+    const values = new FormData(form);
     const feedback = form.querySelector(".mock-feedback");
     const button = form.querySelector('button[type="submit"]');
     if (button) button.disabled = true;
@@ -9643,12 +10070,40 @@ document.addEventListener("submit", async (event) => {
         `/api/family/leaderboard-consent/${encodeURIComponent(form.dataset.learnerId)}`,
         {
           method: "PUT",
-          body: JSON.stringify({ optIn: new FormData(form).has("optIn") }),
+          body: JSON.stringify({
+            optIn: values.has("optIn"),
+            displayName: String(values.get("displayName") || "").trim(),
+          }),
         },
       );
       familyPlannerState.loadedAt = 0;
       await loadFamilyPlannerPage("parent-monitoring", true);
       showDemoToast("Learner leaderboard privacy saved.");
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (form.dataset.form === "family-reward-redemption-review") {
+    const values = new FormData(form);
+    const feedback = form.querySelector(".mock-feedback");
+    const button = submitter;
+    const decision = button?.value;
+    if (!["approved", "rejected"].includes(decision)) return;
+    if (button) button.disabled = true;
+    if (feedback) feedback.textContent = decision === "approved" ? "Approving request and deducting coins…" : "Declining request and releasing reserved coins…";
+    try {
+      await edupilotApi.request(
+        `/api/family/student-reward-redemptions/${encodeURIComponent(form.dataset.redemptionId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ decision, note: String(values.get("note") || "").trim() }),
+        },
+      );
+      familyPlannerState.loadedAt = 0;
+      await loadFamilyPlannerPage("parent-monitoring", true);
+      showDemoToast(decision === "approved" ? "In-app reward approved." : "Reward request declined; reserved coins released.");
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
       if (button) button.disabled = false;
@@ -9740,6 +10195,24 @@ document.addEventListener("submit", async (event) => {
       });
       showDemoToast("Reply sent.");
       await renderFamilyCollaborationPage(window.location.hash.slice(1));
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (form.dataset.form === "curriculum-catalog-import") {
+    const feedback = form.querySelector(".mock-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.disabled = true;
+    if (feedback) feedback.textContent = "Importing and validating curriculum rows…";
+    try {
+      const result = await edupilotApi.request("/api/academy/curricula/import", {
+        method: "POST",
+        body: new FormData(form),
+      });
+      if (feedback) feedback.textContent = result.message;
+      await renderAcademyOperationsPage("curriculum-catalog");
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
       if (button) button.disabled = false;
@@ -9928,6 +10401,30 @@ document.addEventListener("submit", async (event) => {
     }
     return;
   }
+  if (form.dataset.form === "super-admin-bootstrap-verify") {
+    const values = new FormData(form);
+    const feedback = form.querySelector(".form-feedback");
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.disabled = true;
+    if (feedback) feedback.textContent = "Verifying email and creating the global Super Admin account…";
+    try {
+      const result = await edupilotApi.request(
+        `/api/auth/super-admin-bootstrap/${encodeURIComponent(form.dataset.applicationId)}/verify`,
+        { method: "POST", body: JSON.stringify({ emailCode: String(values.get("emailCode") || "").trim() }) },
+      );
+      await refreshAccountProfile(result.user);
+      await hydratePersistentState();
+      sessionStorage.setItem("edupilotRole", "system");
+      sessionStorage.setItem("edupilotWorkspace", "System operations");
+      lastWorkspaceArea = "System operations";
+      window.location.hash = "audit-integrations";
+      render();
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
   if (form.dataset.form === "family-account-profile") {
     const values = new FormData(form);
     const button = form.querySelector('button[type="submit"]');
@@ -9946,7 +10443,6 @@ document.addEventListener("submit", async (event) => {
             timezone: String(values.get("timezone") || "").trim(),
             preferredLanguage: String(values.get("preferredLanguage") || ""),
             gradeLevel: String(values.get("gradeLevel") || "").trim(),
-            schoolName: String(values.get("schoolName") || "").trim(),
             phoneConsent: values.has("phoneConsent"),
             profileConfirmed: values.has("profileConfirmed"),
           }),
@@ -10081,7 +10577,7 @@ document.addEventListener("submit", async (event) => {
       if (form.dataset.form === "admin-review") {
         reviewBody.tenantId = String(values.get("tenantId") || "");
       }
-      await edupilotApi.request(`/${endpoint}/${encodeURIComponent(form.dataset.applicationId)}`, {
+      await edupilotApi.request(`/api/${endpoint}/${encodeURIComponent(form.dataset.applicationId)}`, {
         method: "PATCH",
         body: JSON.stringify(reviewBody),
       });
@@ -10135,10 +10631,20 @@ document.addEventListener("submit", async (event) => {
       }
       nextRules[key] = { xp, coins };
     }
+    const catalog = (adminGamificationPolicy?.catalog ?? []).map((item) => {
+      const cost = Number(formData.get(`catalog-${item.id}-cost`));
+      return { id: item.id, cost, active: formData.has(`catalog-${item.id}-active`) };
+    });
+    if (catalog.length !== 2 || catalog.some((item) => !Number.isInteger(item.cost) || item.cost < 1 || item.cost > 5000)) {
+      if (feedback) feedback.textContent = "Enter a whole-number catalog cost between 1 and 5,000 coins.";
+      return;
+    }
     const policy = {
       rules: nextRules,
-      parentApprovalRequired: formData.has("parentApprovalRequired"),
+      parentApprovalRequired: true,
+      redemptionApprovalRequired: formData.has("redemptionApprovalRequired"),
       certificatePreviews: formData.has("certificatePreviews"),
+      catalog,
     };
     if (currentApiUser()?.role === "admin") {
       try {
@@ -10160,7 +10666,7 @@ document.addEventListener("submit", async (event) => {
     writeLearningDemoState(state);
     render();
     showDemoToast(currentApiUser()?.role === "admin"
-      ? "Tenant reward policy saved for future sample rewards."
+      ? "Tenant reward rules, approvals, and catalog saved."
       : "Demo reward policy saved to this browser session.");
     return;
   }
@@ -11342,6 +11848,23 @@ document.addEventListener("submit", async (event) => {
       if (feedback) feedback.textContent = "Record saved to PostgreSQL with account or tenant-staff visibility.";
       showDemoToast("Operations record saved.");
       render();
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      if (button) button.disabled = false;
+    }
+    return;
+  }
+  if (form.dataset.form === "super-admin-bootstrap") {
+    const button = form.querySelector('button[type="submit"]');
+    const feedback = form.querySelector(".form-feedback");
+    if (button) button.disabled = true;
+    if (feedback) feedback.textContent = "Scanning your profile photo and sending the email verification code…";
+    try {
+      const application = await edupilotApi.request("/api/auth/super-admin-bootstrap", {
+        method: "POST",
+        body: new FormData(form),
+      });
+      renderSuperAdminBootstrapVerificationStep(form, application);
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
       if (button) button.disabled = false;

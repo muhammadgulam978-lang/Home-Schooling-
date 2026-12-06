@@ -15,23 +15,29 @@
     "db:backup:list": "node database-backup.js list",
     "db:backup:verify": "node database-backup.js verify",
     "db:backup:restore": "node database-backup.js restore",
-    "test": "node --check app.js && node --check server.js && node --check academy-validation.js && node --check home-family-validation.js && node --check admin-application-validation.js && node --check clamav.js && node --check sms.js && node --check database-backup.js && node --check admin-bootstrap.js && node --check homeschool-service/server.js && node --check homeschool-service/database.js && node --check homeschool-service/google-calendar.js && node --check homeschool-service/manage-admin.js && node --check homeschool-service/public/app.js && node --test tests/academy-validation.test.js tests/admin-application-validation.test.js tests/admin-bootstrap.test.js tests/clamav.test.js tests/home-family-validation.test.js tests/jazzcash.test.js tests/planner-validation.test.js tests/sms.test.js"
+    "test": "node --check app.js && node --check server.js && node --check student-rewards-validation.js && node --check student-profile-validation.js && node --check academy-validation.js && node --check home-family-validation.js && node --check curriculum-catalog-validation.js && node --check curriculum-file-import.js && node --check stbb-curriculum-sync.js && node --check admin-application-validation.js && node --check super-admin-bootstrap-validation.js && node --check clamav.js && node --check sms.js && node --check database-backup.js && node --check admin-bootstrap.js && node --check homeschool-service/server.js && node --check homeschool-service/database.js && node --check homeschool-service/google-calendar.js && node --check homeschool-service/manage-admin.js && node --check homeschool-service/public/app.js && node --test tests/academy-validation.test.js tests/admin-application-validation.test.js tests/admin-bootstrap.test.js tests/super-admin-bootstrap-validation.test.js tests/clamav.test.js tests/curriculum-catalog-validation.test.js tests/curriculum-file-import.test.js tests/stbb-curriculum-sync.test.js tests/home-family-validation.test.js tests/student-profile-validation.test.js tests/student-rewards-validation.test.js tests/jazzcash.test.js tests/planner-validation.test.js tests/sms.test.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
+  "engines": {
+    "node": ">=20.16.0"
+  },
   "dependencies": {
     "bcryptjs": "^3.0.3",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "express-rate-limit": "^8.7.5",
+    "fflate": "^0.8.2",
     "helmet": "^8.3.0",
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.5.0",
     "nodemailer": "^10.6.1",
+    "node-html-parser": "^9.0.10",
     "otplib": "^13.6.0",
     "pg": "^8.23.1",
+    "pdf-parse": "^2.4.5",
     "qrcode": "^1.5.4",
     "ws": "^8.23.0"
   }

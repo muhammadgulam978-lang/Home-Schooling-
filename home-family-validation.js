@@ -7,7 +7,22 @@ function normalizeHomeFamilyDetails(kind, input) {
       required: ["grade", "curriculum"],
     },
     academic_plan: {
-      strings: { academicYear: 20, semester: 80, curriculum: 120, grade: 60, subjects: 300, promotionTarget: 80, annualGoal: 2000, chapter: 180, objectives: 2000 },
+      strings: {
+        academicYear: 20,
+        semester: 80,
+        curriculum: 120,
+        board: 120,
+        schoolName: 120,
+        grade: 60,
+        subjects: 3000,
+        books: 3000,
+        syllabusUrl: 500,
+        sourceLabel: 160,
+        promotionTarget: 80,
+        annualGoal: 2000,
+        chapter: 180,
+        objectives: 2000,
+      },
       numbers: { weeklyHours: [1, 60] },
       required: ["academicYear", "semester", "curriculum", "grade", "subjects", "annualGoal"],
     },
@@ -62,6 +77,13 @@ function normalizeHomeFamilyDetails(kind, input) {
   }
   if (schema.required.some((key) => !normalized[key])) return null;
   if (kind === "portfolio_activity" && normalized.activityDate && !isPlannerDate(normalized.activityDate)) return null;
+  if (kind === "academic_plan" && normalized.syllabusUrl) {
+    try {
+      if (new URL(normalized.syllabusUrl).protocol !== "https:") return null;
+    } catch {
+      return null;
+    }
+  }
   return normalized;
 }
 

@@ -19,7 +19,17 @@ const nodemailer = require("nodemailer");
 const { isPlannerDate, isPlannerDateTime } = require("./planner-validation");
 const { normalizeRubricCriteria, sumRubricScores } = require("./academy-validation");
 const { normalizeHomeFamilyDetails } = require("./home-family-validation");
+const { normalizeCurriculumUpload } = require("./curriculum-file-import");
+const { fetchStbbCurriculumDrafts } = require("./stbb-curriculum-sync");
 const { normalizeAdminApplicationInput } = require("./admin-application-validation");
+const { normalizeSuperAdminBootstrapInput } = require("./super-admin-bootstrap-validation");
+const { calculateAge, normalizeDateOfBirth, normalizeStudentProfile } = require("./student-profile-validation");
+const {
+  normalizeStudentRewardPolicy,
+  studentRewardCatalogDefaults,
+  studentRewardChallengeDefinitions,
+  studentRewardRuleDefaults,
+} = require("./student-rewards-validation");
 const { scanUploadedFiles } = require("./clamav");
 const { sendSms } = require("./sms");
 const {
@@ -305,6 +315,9 @@ CREATE TABLE IF NOT EXISTS student_reward_accounts (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE student_reward_accounts ADD COLUMN IF NOT EXISTS active_cosmetic TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE student_reward_accounts ADD COLUMN IF NOT EXISTS leaderboard_photo_opt_in BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE student_reward_accounts ADD COLUMN IF NOT EXISTS leaderboard_display_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE student_reward_accounts ADD COLUMN IF NOT EXISTS leaderboard_consent_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS student_reward_events (
   id UUID PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
@@ -321,6 +334,8 @@ CREATE INDEX IF NOT EXISTS idx_student_reward_events_user
   ON student_reward_events(user_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_student_reward_accounts_leaderboard
   ON student_reward_accounts(tenant_id,xp DESC) WHERE leaderboard_opt_in;
+CREATE INDEX IF NOT EXISTS idx_student_reward_accounts_global_leaderboard
+  ON student_reward_accounts(xp DESC) WHERE leaderboard_opt_in AND leaderboard_photo_opt_in;
 WITH removed_starter_balances AS (
   DELETE FROM student_reward_events
   WHERE event_key='starter-balance' AND event_type='starter_balance'
@@ -345,10 +360,40 @@ CREATE TABLE IF NOT EXISTS student_reward_policies (
   tenant_id INTEGER PRIMARY KEY REFERENCES tenants(id),
   rules JSONB NOT NULL DEFAULT '{}'::jsonb,
   parent_approval_required BOOLEAN NOT NULL DEFAULT TRUE,
+  redemption_approval_required BOOLEAN NOT NULL DEFAULT TRUE,
   certificate_previews BOOLEAN NOT NULL DEFAULT TRUE,
   updated_by INTEGER REFERENCES users(id),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE student_reward_policies
+  ADD COLUMN IF NOT EXISTS redemption_approval_required BOOLEAN NOT NULL DEFAULT TRUE;
+CREATE TABLE IF NOT EXISTS student_reward_catalog_items (
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  item_id TEXT NOT NULL,
+  cost INTEGER NOT NULL CHECK (cost BETWEEN 1 AND 5000),
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  updated_by INTEGER REFERENCES users(id),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (tenant_id,item_id)
+);
+CREATE TABLE IF NOT EXISTS student_reward_redemptions (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  learner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  reward_id TEXT NOT NULL,
+  cost INTEGER NOT NULL CHECK (cost BETWEEN 1 AND 5000),
+  status TEXT NOT NULL CHECK (status IN ('pending_parent','approved','rejected')),
+  reviewed_by INTEGER REFERENCES users(id),
+  reviewed_at TIMESTAMPTZ,
+  review_note TEXT NOT NULL DEFAULT '' CHECK (length(review_note) <= 500),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_student_reward_redemptions_family
+  ON student_reward_redemptions(tenant_id,learner_id,status,created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_student_reward_redemptions_open
+  ON student_reward_redemptions(learner_id,reward_id)
+  WHERE status IN ('pending_parent','approved');
 CREATE TABLE IF NOT EXISTS invoices (
   id SERIAL PRIMARY KEY,
   invoice_ref TEXT UNIQUE NOT NULL,
@@ -435,6 +480,31 @@ CREATE TABLE IF NOT EXISTS public_curriculum_references (
   sort_order INTEGER NOT NULL,
   verified_on DATE NOT NULL
 );
+CREATE TABLE IF NOT EXISTS curriculum_catalog_entries (
+  id UUID PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  board TEXT NOT NULL,
+  curriculum TEXT NOT NULL,
+  grade TEXT NOT NULL,
+  academic_year TEXT NOT NULL,
+  subjects JSONB NOT NULL CHECK (jsonb_typeof(subjects)='array'),
+  syllabus_url TEXT NOT NULL DEFAULT '',
+  source_label TEXT NOT NULL DEFAULT '',
+  source_url TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending_review'
+    CHECK (status IN ('pending_review','approved','revision_requested','rejected')),
+  created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  reviewer_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  reviewer_note TEXT NOT NULL DEFAULT '',
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id,board,curriculum,grade,academic_year),
+  CHECK (syllabus_url='' OR syllabus_url LIKE 'https://%'),
+  CHECK (source_url='' OR source_url LIKE 'https://%')
+);
+CREATE INDEX IF NOT EXISTS idx_curriculum_catalog_tenant_status
+  ON curriculum_catalog_entries(tenant_id,status,board,grade);
 CREATE TABLE IF NOT EXISTS public_site_pages (
   slug TEXT PRIMARY KEY CHECK (slug IN ('public-about','public-pricing','public-contact')),
   title TEXT NOT NULL,
@@ -902,6 +972,22 @@ CREATE TABLE IF NOT EXISTS uploads (
   scan_status TEXT NOT NULL DEFAULT 'unscanned',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE TABLE IF NOT EXISTS student_profile_certificates (
+  id BIGSERIAL PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  uploaded_by INTEGER NOT NULL REFERENCES users(id),
+  upload_id INTEGER NOT NULL UNIQUE REFERENCES uploads(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  issuing_organization TEXT NOT NULL DEFAULT '',
+  issue_date DATE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_student_profile_certificates_student
+  ON student_profile_certificates(tenant_id,student_id,created_at DESC);
+ALTER TABLE curriculum_catalog_entries
+  ADD COLUMN IF NOT EXISTS source_upload_id INTEGER REFERENCES uploads(id) ON DELETE SET NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_photo_upload_id INTEGER REFERENCES uploads(id);
 CREATE TABLE IF NOT EXISTS content_intake_items (
   id UUID PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
@@ -1184,6 +1270,24 @@ CREATE TABLE IF NOT EXISTS admin_application_verification_codes (
   resend_window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE TABLE IF NOT EXISTS super_admin_bootstrap_applications (
+  id UUID PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  profile_photo_stored_name TEXT NOT NULL,
+  profile_photo_original_name TEXT NOT NULL,
+  profile_photo_mime_type TEXT NOT NULL,
+  profile_photo_size_bytes INTEGER NOT NULL,
+  profile_photo_scan_status TEXT NOT NULL CHECK (profile_photo_scan_status='clean'),
+  code_hash TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  resend_count INTEGER NOT NULL DEFAULT 0,
+  resend_window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 CREATE TABLE IF NOT EXISTS exam_attempts (
   id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
@@ -1417,7 +1521,7 @@ async function seedUsers() {
 }
 
 async function seedPublicCurriculumReferences() {
-  const verifiedOn = "2026-07-14";
+  const verifiedOn = "2026-12-05";
   const references = [
     {
       slug: "national-curriculum-pakistan",
@@ -1446,6 +1550,19 @@ async function seedPublicCurriculumReferences() {
       sortOrder: 20,
     },
     {
+      slug: "sindh-textbook-board",
+      category: "Provincial textbook authority",
+      name: "Sindh curriculum and textbook pathway (SELD / STBB)",
+      organization: "School Education & Literacy Department and Sindh Textbook Board, Government of Sindh",
+      coverage: "The official STBB eBooks portal lists 196+ textbooks across ECCE/Kachi through Class XII, in Sindhi, Urdu, and English. Check the portal for current titles and editions; school booklists may differ.",
+      description: "Provincial curriculum and textbook context, not a separate examination board. This links families to STBB's live grade- and medium-based book catalog rather than copying the textbooks into EduPilot.",
+      sourceLabel: "Sindh Textbook Board · Official eBooks portal",
+      sourceUrl: "https://ebooks.stbb.edu.pk/",
+      localEvidenceLabel: "Sindh SELD · Digital Learning Platform",
+      localEvidenceUrl: "https://sindheducation.gov.pk/pages.jsp?page=digitallearningplatform",
+      sortOrder: 25,
+    },
+    {
       slug: "bsek",
       category: "Examination board",
       name: "Board of Secondary Education Karachi (BSEK)",
@@ -1457,6 +1574,19 @@ async function seedPublicCurriculumReferences() {
       localEvidenceLabel: null,
       localEvidenceUrl: null,
       sortOrder: 30,
+    },
+    {
+      slug: "fbise",
+      category: "Examination board",
+      name: "Federal Board of Intermediate and Secondary Education (FBISE)",
+      organization: "Federal Board of Intermediate and Secondary Education",
+      coverage: "Federal SSC and HSSC examination pathway. A Karachi school or college is included only if its current FBISE affiliation and offered classes are confirmed.",
+      description: "An examination board, not a separate curriculum framework. Check the current official affiliated-institution directory before selecting this pathway for a school.",
+      sourceLabel: "FBISE · Official website",
+      sourceUrl: "https://www.fbise.edu.pk/",
+      localEvidenceLabel: null,
+      localEvidenceUrl: null,
+      sortOrder: 35,
     },
     {
       slug: "biek",
@@ -1496,6 +1626,45 @@ async function seedPublicCurriculumReferences() {
       localEvidenceLabel: "Karachi Grammar School · College Section",
       localEvidenceUrl: "https://kgs.edu.pk/college-section/",
       sortOrder: 60,
+    },
+    {
+      slug: "english-national-curriculum",
+      category: "International curriculum framework",
+      name: "National Curriculum of England (British curriculum)",
+      organization: "Department for Education, United Kingdom",
+      coverage: "Early Years, Primary, and Secondary stages are offered by some Karachi international schools; one verified local example describes a 3–18 British pathway.",
+      description: "A curriculum framework, distinct from an examination board. Schools may use Cambridge or Pearson qualifications at examination stages; verify each school's actual subjects and exam provider.",
+      sourceLabel: "UK Department for Education · National curriculum",
+      sourceUrl: "https://www.gov.uk/national-curriculum",
+      localEvidenceLabel: "International School of Karachi · Academics",
+      localEvidenceUrl: "https://isk.edu.pk/academics/",
+      sortOrder: 70,
+    },
+    {
+      slug: "pearson-edexcel",
+      category: "International curriculum and qualifications pathway",
+      name: "Pearson Edexcel International pathway",
+      organization: "Pearson Qualifications",
+      coverage: "iPrimary, iLowerSecondary, International GCSE, and International Advanced Level (IAL); International School of Karachi publicly lists Pearson Edexcel IGCSE and A Level.",
+      description: "An international school programme and qualifications route used by some Karachi schools. It is not the same as the Cambridge pathway; subject and exam availability depend on the school.",
+      sourceLabel: "Pearson · International qualifications",
+      sourceUrl: "https://qualifications.pearson.com/en/qualifications/edexcel-international-gcses.html",
+      localEvidenceLabel: "International School of Karachi · Academics",
+      localEvidenceUrl: "https://isk.edu.pk/academics/",
+      sortOrder: 80,
+    },
+    {
+      slug: "american-curriculum-ap",
+      category: "International school curriculum pathway",
+      name: "American curriculum and Advanced Placement (AP)",
+      organization: "Karachi American School",
+      coverage: "Karachi American School states that it offers an English-language American curriculum from Pre-K through Grade 12 and an AP college-preparatory programme.",
+      description: "A verified Karachi school-specific pathway, not a claim that every private school follows a US curriculum. AP is an advanced course/exam programme, not a separate school curriculum.",
+      sourceLabel: "Karachi American School · Official website",
+      sourceUrl: "https://www.kas.edu.pk/",
+      localEvidenceLabel: "Karachi American School · About",
+      localEvidenceUrl: "https://www.kas.edu.pk/",
+      sortOrder: 90,
     },
   ];
   for (const reference of references) {
@@ -1694,7 +1863,8 @@ async function authenticateToken(token) {
   if (!payload.sub || !payload.tenant) return null;
   const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
   const result = await pool.query(
-    `SELECT u.id,u.name,u.email,u.role AS primary_role,u.secondary_role,u.mfa_enabled,
+    `SELECT u.id,u.name,u.email,u.role AS primary_role,u.secondary_role,u.mfa_enabled,u.is_demo,
+     u.profile_photo_upload_id,
      u.educator_approval_status,u.account_approval_status,u.phone_e164,u.email_verified_at,u.phone_verified_at,
        e.id AS educator_application_id,e.status AS educator_application_status,
        e.review_note AS educator_review_note,
@@ -1753,6 +1923,11 @@ async function authenticate(req, res, next) {
     const applicationRoute = /^\/api\/auth\/family-applications\/[0-9a-f-]{36}\/(profile|verify-phone|resend-phone)$/i.test(req.path);
     const accountRoute = req.path === "/api/auth/me"
       || (req.path === "/api/auth/profile" && req.method === "GET")
+      || (req.method === "GET" && (
+        req.path === "/api/student/profile"
+        || req.path === "/api/student/profile/photo"
+        || /^\/api\/student-profile-certificates\/\d+$/.test(req.path)
+      ))
       || (req.path === "/api/auth/logout" && req.method === "POST");
     if (!applicationRoute && !accountRoute) {
       return res.status(403).json({
@@ -1794,6 +1969,13 @@ function requireRole(...roles) {
   };
 }
 
+function requireRealSuperAdmin(req, res, next) {
+  if (req.user.role !== "system" || req.user.is_demo) {
+    return res.status(403).json({ error: "Only the real Super Admin can review admin applications." });
+  }
+  next();
+}
+
 async function accountHasPlanEntitlement(user, planCode) {
   const result = await pool.query(
     `SELECT EXISTS (
@@ -1808,6 +1990,7 @@ async function accountHasPlanEntitlement(user, planCode) {
              WHERE f.tenant_id=$1 AND f.guardian_id=s.user_id AND f.learner_id=$3
                AND f.revoked_at IS NULL
            ))
+       )
      ) AS entitled`,
     [user.tenant_id, planCode, user.id, user.role],
   );
@@ -2028,6 +2211,12 @@ function isAcceptedEducatorDocument(file) {
       && header.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
     || ([".jpg", ".jpeg"].includes(extension) && file.mimetype === "image/jpeg"
       && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff);
+}
+
+function safeUploadedOriginalName(file) {
+  return path.basename(String(file.originalname || "").replaceAll("\\", "/"))
+    .replace(/[\u0000-\u001f\u007f"]/g, "")
+    .slice(0, 180) || "student-document";
 }
 
 async function deliverEducatorOtp(application, channel, code, accountType = "educator") {
@@ -2447,6 +2636,290 @@ app.post("/api/auth/account-applications/:applicationId/resend", async (req, res
   }
 });
 
+app.get("/api/auth/admin-onboarding/status", async (req, res) => {
+  const result = await pool.query(
+    "SELECT 1 FROM users WHERE role='system' AND is_demo=false LIMIT 1",
+  );
+  res.json({ mode: result.rowCount ? "application" : "bootstrap" });
+});
+
+app.post("/api/auth/super-admin-bootstrap", upload.single("profilePhoto"), scanUploadedFiles, async (req, res) => {
+  const profilePhoto = req.file;
+  const discardPhoto = () => {
+    if (profilePhoto) fs.rmSync(profilePhoto.path, { force: true });
+  };
+  const input = normalizeSuperAdminBootstrapInput({
+    name: req.body.name,
+    email: req.body.email,
+    password: req.body.password,
+    termsAccepted: req.body.termsAccepted === "true",
+  });
+  if (!input) {
+    discardPhoto();
+    return res.status(400).json({
+      error: "Enter your name, a valid email, a password with at least 12 characters (72 UTF-8 bytes maximum), and accept the Terms and Privacy Policy.",
+    });
+  }
+  if (!profilePhoto
+      || !["image/jpeg", "image/png"].includes(profilePhoto.mimetype)
+      || ![".jpg", ".jpeg", ".png"].includes(path.extname(profilePhoto.originalname).toLowerCase())
+      || !isAcceptedEducatorDocument(profilePhoto)) {
+    discardPhoto();
+    return res.status(400).json({ error: "Upload a valid JPG or PNG profile photo." });
+  }
+
+  let superAdmin;
+  let existingUser;
+  let pending;
+  try {
+    [superAdmin, existingUser, pending] = await Promise.all([
+      pool.query("SELECT 1 FROM users WHERE role='system' AND is_demo=false LIMIT 1"),
+      pool.query("SELECT 1 FROM users WHERE lower(email)=lower($1) LIMIT 1", [input.email]),
+      pool.query("SELECT id,email FROM super_admin_bootstrap_applications WHERE email=$1", [input.email]),
+    ]);
+  } catch (error) {
+    discardPhoto();
+    throw error;
+  }
+  if (superAdmin.rowCount) {
+    discardPhoto();
+    return res.status(409).json({ error: "The first Super Admin is already registered. Use the reviewed admin application instead." });
+  }
+  if (existingUser.rowCount) {
+    discardPhoto();
+    return res.status(409).json({ error: "An account with this email already exists." });
+  }
+  if (pending.rowCount) {
+    discardPhoto();
+    return res.json({
+      applicationId: pending.rows[0].id,
+      email: pending.rows[0].email,
+      status: "pending_verification",
+      existing: true,
+      message: "An email verification is already pending for this address. Enter the code or resend it.",
+    });
+  }
+
+  const applicationId = crypto.randomUUID();
+  const emailCode = createEducatorOtp();
+  try {
+    const passwordHash = await bcrypt.hash(input.password, 12);
+    const created = await pool.query(
+      `INSERT INTO super_admin_bootstrap_applications(
+         id,name,email,password_hash,profile_photo_stored_name,profile_photo_original_name,
+         profile_photo_mime_type,profile_photo_size_bytes,profile_photo_scan_status,
+         code_hash,expires_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW()+INTERVAL '10 minutes')
+       ON CONFLICT(email) DO NOTHING
+       RETURNING id,email`,
+      [
+        applicationId,input.name,input.email,passwordHash,profilePhoto.filename,
+        profilePhoto.originalname,profilePhoto.mimetype,profilePhoto.size,profilePhoto.scanStatus,
+        hashEducatorOtp(applicationId, "email", emailCode),
+      ],
+    );
+    if (!created.rowCount) {
+      discardPhoto();
+      const current = await pool.query(
+        "SELECT id,email FROM super_admin_bootstrap_applications WHERE email=$1",
+        [input.email],
+      );
+      if (current.rowCount) {
+        return res.json({
+          applicationId: current.rows[0].id,
+          email: current.rows[0].email,
+          status: "pending_verification",
+          existing: true,
+          message: "An email verification is already pending for this address. Enter the code or resend it.",
+        });
+      }
+      return res.status(409).json({ error: "The first Super Admin has just been registered. Reload and request standard admin access." });
+    }
+  } catch (error) {
+    discardPhoto();
+    throw error;
+  }
+
+  let delivery = { status: "failed" };
+  try {
+    delivery = await deliverEducatorOtp({ id: applicationId, email: input.email }, "email", emailCode, "Super Admin");
+  } catch (error) {
+    console.error(`[super-admin-bootstrap] email delivery failed for application ${applicationId}: ${error.message}`);
+  }
+  res.status(201).json({
+    applicationId,
+    email: input.email,
+    status: "pending_verification",
+    delivery,
+    message: delivery.status === "failed"
+      ? "Your application is saved, but the code could not be delivered. Use Resend email code after checking the mail configuration."
+      : "Enter the email verification code to create the first global Super Admin account.",
+  });
+});
+
+app.post("/api/auth/super-admin-bootstrap/:applicationId/resend", async (req, res) => {
+  const applicationId = String(req.params.applicationId || "");
+  if (!isUuid(applicationId)) return res.status(400).json({ error: "Invalid Super Admin setup request." });
+  const code = createEducatorOtp();
+  const client = await pool.connect();
+  let application;
+  try {
+    await client.query("BEGIN");
+    const superAdmin = await client.query(
+      "SELECT 1 FROM users WHERE role='system' AND is_demo=false LIMIT 1",
+    );
+    if (superAdmin.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "The first Super Admin is already registered." });
+    }
+    const found = await client.query(
+      `SELECT id,email,profile_photo_stored_name,sent_at,resend_count,resend_window_started_at
+       FROM super_admin_bootstrap_applications WHERE id=$1 FOR UPDATE`,
+      [applicationId],
+    );
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Super Admin setup request not found." });
+    }
+    application = found.rows[0];
+    if (Date.now() - new Date(application.sent_at).getTime() < 30_000) {
+      await client.query("ROLLBACK");
+      return res.status(429).json({ error: "Wait 30 seconds before requesting another code." });
+    }
+    const withinWindow = Date.now() - new Date(application.resend_window_started_at).getTime() < 60 * 60 * 1000;
+    if (withinWindow && application.resend_count >= 5) {
+      await client.query("ROLLBACK");
+      return res.status(429).json({ error: "The resend limit has been reached. Try again in an hour." });
+    }
+    await client.query(
+      `UPDATE super_admin_bootstrap_applications
+       SET code_hash=$1,expires_at=NOW()+INTERVAL '10 minutes',attempts=0,
+           sent_at=NOW(),resend_count=$2,resend_window_started_at=$3
+       WHERE id=$4`,
+      [
+        hashEducatorOtp(applicationId, "email", code),
+        withinWindow ? application.resend_count + 1 : 1,
+        withinWindow ? application.resend_window_started_at : new Date(),
+        applicationId,
+      ],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  try {
+    const delivery = await deliverEducatorOtp(application, "email", code, "Super Admin");
+    return res.json({ delivery, message: "A new email verification code was sent." });
+  } catch (error) {
+    console.error(`[super-admin-bootstrap] email resend failed for application ${applicationId}: ${error.message}`);
+    return res.status(503).json({ error: "Unable to send the email verification code right now. Try again later." });
+  }
+});
+
+app.post("/api/auth/super-admin-bootstrap/:applicationId/verify", async (req, res) => {
+  const applicationId = String(req.params.applicationId || "");
+  const submittedCode = String(req.body.emailCode || "").trim();
+  if (!isUuid(applicationId)) return res.status(400).json({ error: "Invalid Super Admin setup request." });
+  const client = await pool.connect();
+  let application;
+  let user;
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(1948275051)");
+    const found = await client.query(
+      "SELECT * FROM super_admin_bootstrap_applications WHERE id=$1 FOR UPDATE",
+      [applicationId],
+    );
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Super Admin setup request not found." });
+    }
+    application = found.rows[0];
+    const superAdmin = await client.query(
+      "SELECT 1 FROM users WHERE role='system' AND is_demo=false LIMIT 1",
+    );
+    if (superAdmin.rowCount) {
+      await client.query("DELETE FROM super_admin_bootstrap_applications WHERE id=$1", [applicationId]);
+      await client.query("COMMIT");
+      await fs.promises.rm(path.join(uploadDirectory, application.profile_photo_stored_name), { force: true });
+      return res.status(409).json({ error: "The first Super Admin has already been registered. Use the reviewed admin application instead." });
+    }
+    const record = application;
+    if (record.attempts >= 5 || new Date(record.expires_at).getTime() <= Date.now()) {
+      await client.query("COMMIT");
+      return res.status(400).json({ error: "The email code is expired or locked. Request a new code." });
+    }
+    const submittedHash = hashEducatorOtp(applicationId, "email", submittedCode);
+    const matches = /^[0-9]{6}$/.test(submittedCode)
+      && crypto.timingSafeEqual(Buffer.from(submittedHash), Buffer.from(record.code_hash));
+    if (!matches) {
+      await client.query(
+        "UPDATE super_admin_bootstrap_applications SET attempts=attempts+1 WHERE id=$1",
+        [applicationId],
+      );
+      await client.query("COMMIT");
+      return res.status(400).json({ error: "The email verification code is incorrect." });
+    }
+    const existingUser = await client.query(
+      "SELECT 1 FROM users WHERE lower(email)=lower($1) LIMIT 1",
+      [application.email],
+    );
+    if (existingUser.rowCount) {
+      await client.query("DELETE FROM super_admin_bootstrap_applications WHERE id=$1", [applicationId]);
+      await client.query("COMMIT");
+      await fs.promises.rm(path.join(uploadDirectory, application.profile_photo_stored_name), { force: true });
+      return res.status(409).json({ error: "An account with this email was created before verification. Start again with another email." });
+    }
+    const createdUser = await client.query(
+      `INSERT INTO users(
+         name,email,password_hash,role,is_demo,terms_accepted_at,email_verified_at,
+         account_approval_status,educator_approval_status,tenant_id
+       )
+       VALUES ($1,$2,$3,'system',false,NOW(),NOW(),'approved','not_required',1)
+       RETURNING id,name,email,role,tenant_id`,
+      [application.name, application.email, application.password_hash],
+    );
+    user = createdUser.rows[0];
+    const profilePhotoUpload = await client.query(
+      `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+      [
+        user.id, user.tenant_id, application.profile_photo_original_name,
+        application.profile_photo_stored_name, application.profile_photo_mime_type,
+        application.profile_photo_size_bytes, application.profile_photo_scan_status,
+      ],
+    );
+    user.profile_photo_upload_id = profilePhotoUpload.rows[0].id;
+    await client.query(
+      "UPDATE users SET profile_photo_upload_id=$1 WHERE id=$2",
+      [user.profile_photo_upload_id, user.id],
+    );
+    await client.query(
+      "INSERT INTO tenant_memberships(tenant_id,user_id,role) VALUES ($1,$2,'system')",
+      [user.tenant_id, user.id],
+    );
+    await client.query(
+      `INSERT INTO audit_events(tenant_id,actor_id,action,target_type,target_id,metadata)
+       VALUES ($1,$2,'super_admin.bootstrap','user',$3,$4::jsonb)`,
+      [user.tenant_id, user.id, String(user.id), JSON.stringify({ source: "public_email_otp" })],
+    );
+    await client.query("DELETE FROM super_admin_bootstrap_applications WHERE id=$1", [applicationId]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    if (error.code === "23505") {
+      return res.status(409).json({ error: "The first Super Admin or this email was registered by another request. Reload and sign in or apply for admin access." });
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+  return sendAuthenticatedSession(req, res, user);
+});
+
 app.post("/api/auth/admin-applications", upload.fields([
   { name: "profilePhoto", maxCount: 1 },
   { name: "identityDocument", maxCount: 1 },
@@ -2535,10 +3008,8 @@ app.post("/api/auth/admin-applications", upload.fields([
   try {
     reviewer = await pool.query(
       `SELECT 1 FROM users
-       WHERE role='system' AND account_approval_status='approved'
-         AND ($1::boolean=false OR is_demo=false)
+         WHERE role='system' AND account_approval_status='approved' AND is_demo=false
        LIMIT 1`,
-      [isProduction],
     );
   } catch (error) {
     discardFiles();
@@ -2739,7 +3210,7 @@ app.post("/api/auth/admin-applications/:applicationId/verify", async (req, res) 
       "UPDATE users SET email_verified_at=NOW(),account_approval_status='pending_review' WHERE id=$1",
       [applicant.user_id],
     );
-    const superAdmins = await client.query("SELECT id FROM users WHERE role='system'");
+    const superAdmins = await client.query("SELECT id FROM users WHERE role='system' AND is_demo=false");
     for (const superAdmin of superAdmins.rows) {
       const notification = await client.query(
         "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
@@ -2770,7 +3241,7 @@ app.post("/api/auth/admin-applications/:applicationId/verify", async (req, res) 
   });
 });
 
-app.get("/api/admin-applications", authenticate, requireRole("system"), async (req, res) => {
+app.get("/api/admin-applications", authenticate, requireRole("system"), requireRealSuperAdmin, async (req, res) => {
   const [applications, tenants] = await Promise.all([
     pool.query(
       `SELECT a.id,a.user_id,a.organization_name,a.tenant_id,a.status,a.review_note,a.created_at,
@@ -2792,7 +3263,7 @@ app.get("/api/admin-applications", authenticate, requireRole("system"), async (r
   res.json({ applications: applications.rows, tenants: tenants.rows });
 });
 
-app.patch("/api/admin-applications/:applicationId", authenticate, requireRole("system"), async (req, res) => {
+app.patch("/api/admin-applications/:applicationId", authenticate, requireRole("system"), requireRealSuperAdmin, async (req, res) => {
   const status = String(req.body.status || "");
   const reviewNote = String(req.body.reviewNote || "").trim();
   const applicationId = String(req.params.applicationId || "");
@@ -2906,13 +3377,13 @@ async function downloadAdminApplicationDocument(req, res, next, uploadColumn) {
   });
 }
 
-app.get("/api/admin-applications/:applicationId/profile-photo", authenticate, requireRole("system"), (req, res, next) => {
+app.get("/api/admin-applications/:applicationId/profile-photo", authenticate, requireRole("system"), requireRealSuperAdmin, (req, res, next) => {
   return downloadAdminApplicationDocument(req, res, next, "profile_photo_upload_id");
 });
-app.get("/api/admin-applications/:applicationId/identity-document", authenticate, requireRole("system"), (req, res, next) => {
+app.get("/api/admin-applications/:applicationId/identity-document", authenticate, requireRole("system"), requireRealSuperAdmin, (req, res, next) => {
   return downloadAdminApplicationDocument(req, res, next, "identity_document_upload_id");
 });
-app.get("/api/admin-applications/:applicationId/authorization-document", authenticate, requireRole("system"), (req, res, next) => {
+app.get("/api/admin-applications/:applicationId/authorization-document", authenticate, requireRole("system"), requireRealSuperAdmin, (req, res, next) => {
   return downloadAdminApplicationDocument(req, res, next, "authorization_document_upload_id");
 });
 
@@ -3638,7 +4109,19 @@ app.get("/api/account-applications", authenticate, requireRole("admin", "system"
     `SELECT a.id,a.user_id,a.tenant_id,a.role,a.guardian_id,a.relationship,
        a.guardian_consent_recorded_at,a.profile,a.phone_e164,a.status,a.review_note,
        a.reviewed_at,a.created_at,u.name,u.email,u.email_verified_at,u.phone_verified_at,
-       guardian.name AS guardian_name,guardian.email AS guardian_email
+       guardian.name AS guardian_name,guardian.email AS guardian_email,
+       EXISTS (
+         SELECT 1 FROM uploads photo
+         WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status='clean'
+       ) AS has_profile_photo,
+       COALESCE((
+         SELECT json_agg(json_build_object(
+           'id',c.id,'title',c.title,'issuingOrganization',c.issuing_organization,
+           'issueDate',c.issue_date
+         ) ORDER BY c.created_at DESC)
+         FROM student_profile_certificates c
+         WHERE c.student_id=a.user_id AND c.tenant_id=a.tenant_id
+       ),'[]'::json) AS certificates
      FROM family_account_applications a
      JOIN users u ON u.id=a.user_id
      LEFT JOIN users guardian ON guardian.id=a.guardian_id
@@ -3647,7 +4130,36 @@ app.get("/api/account-applications", authenticate, requireRole("admin", "system"
      LIMIT 200`,
     [isSystem, req.user.tenant_id],
   );
-  res.json({ applications: result.rows });
+  res.json({
+    applications: result.rows.map((application) => ({
+      ...application,
+      profile: application.profile && {
+        ...application.profile,
+        age: calculateAge(application.profile.dateOfBirth),
+      },
+    })),
+  });
+});
+
+app.get("/api/account-applications/:applicationId/student-profile-photo", authenticate, requireRole("admin", "system"), async (req, res, next) => {
+  const result = await pool.query(
+    `SELECT up.stored_name,up.mime_type
+     FROM family_account_applications a
+     JOIN users u ON u.id=a.user_id AND u.profile_photo_upload_id IS NOT NULL
+     JOIN uploads up ON up.id=u.profile_photo_upload_id AND up.scan_status='clean'
+     WHERE a.id=$1 AND a.role='student'
+       AND ($2='system' OR a.tenant_id=$3)`,
+    [req.params.applicationId, req.user.role, req.user.tenant_id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Student profile photo not found." });
+  res.set({
+    "Cache-Control": "private, no-store",
+    "Content-Type": result.rows[0].mime_type,
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.sendFile(path.join(uploadDirectory, result.rows[0].stored_name), (error) => {
+    if (error && !res.headersSent) next(error);
+  });
 });
 
 app.patch("/api/account-applications/:applicationId", authenticate, requireRole("admin", "system"), async (req, res) => {
@@ -4417,7 +4929,7 @@ const homeFamilyRecordKinds = new Set([
   "competition_entry", "experiential_project",
 ]);
 const homeFamilyAttachmentExtensions = new Set([
-  ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp3", ".wav", ".ogg", ".mp4", ".webm",
+  ".pdf", ".csv", ".xls", ".xlsx", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp3", ".wav", ".ogg", ".mp4", ".webm",
   ".doc", ".docx", ".txt",
 ]);
 
@@ -4920,7 +5432,26 @@ app.post("/api/home-school/family-records/:recordId/review", authenticate, requi
       "UPDATE home_school_family_records SET status=$1,updated_at=NOW() WHERE id=$2",
       [status, record.id],
     );
-    const recipients = [...new Set([record.guardian_id, record.created_by].filter((id) => id !== req.user.id))];
+    const rewardUser = { id: Number(record.learner_id), tenant_id: Number(record.tenant_id) };
+    let rewardRecorded = false;
+    if (decision === "finalize" && ["competition_entry", "experiential_project"].includes(record.kind)) {
+      await ensureStudentRewardAccount(client, rewardUser);
+      await client.query(
+        "SELECT user_id FROM student_reward_accounts WHERE user_id=$1 AND tenant_id=$2 FOR UPDATE",
+        [rewardUser.id, rewardUser.tenant_id],
+      );
+      rewardRecorded = await addStudentRewardEvent(
+        client,
+        rewardUser,
+        `family-activity:${record.id}`,
+        "earning",
+        "studyActivity",
+        { label: "Educator-reviewed family activity", recordId: record.id, kind: record.kind },
+        await getStudentRewardPolicy(client, rewardUser.tenant_id),
+      );
+      if (rewardRecorded) await addStudentChallengeProgress(client, rewardUser, "project-month", 1);
+    }
+    const recipients = [...new Set([record.guardian_id, record.created_by, record.learner_id].filter((id) => id !== req.user.id))];
     const notifications = await client.query(
       `INSERT INTO notifications(user_id,title,body)
        SELECT user_id,$2,$3 FROM UNNEST($1::int[]) AS recipients(user_id)
@@ -4929,7 +5460,13 @@ app.post("/api/home-school/family-records/:recordId/review", authenticate, requi
         decision === "finalize" ? `${record.title} was finalized by an assigned educator.` : `${record.title} needs changes: ${note}`],
     );
     await client.query("COMMIT");
-    saved = { review: review.rows[0], notifications: notifications.rows, status };
+    saved = {
+      review: review.rows[0],
+      notifications: notifications.rows,
+      status,
+      learnerId: Number(record.learner_id),
+      rewardRecorded,
+    };
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -4940,6 +5477,7 @@ app.post("/api/home-school/family-records/:recordId/review", authenticate, requi
   for (const notification of saved.notifications) {
     broadcast({ type: "notification", userId: notification.user_id, notification });
   }
+  if (saved.rewardRecorded) broadcastStudentRewardChange({ id: Number(saved.learnerId), tenant_id: req.user.tenant_id });
   broadcast({ type: "home-family-record-updated", tenantId: req.user.tenant_id });
   res.json({ review: saved.review, status: saved.status });
 });
@@ -5116,29 +5654,6 @@ app.put("/api/state/:key", authenticate, async (req, res) => {
   res.json({ key, value: req.body });
 });
 
-const studentRewardRuleDefaults = {
-  lesson: { xp: 10, coins: 2 },
-  practiceSet: { xp: 15, coins: 5 },
-  studyActivity: { xp: 10, coins: 2 },
-  dailyChallenge: { xp: 15, coins: 5 },
-  weeklyChallenge: { xp: 40, coins: 15 },
-  skillChallenge: { xp: 25, coins: 8 },
-  assignmentComplete: { xp: 20, coins: 5 },
-  quizPassed: { xp: 25, coins: 7 },
-  scoreAbove90: { xp: 40, coins: 10 },
-  learningStreak7: { xp: 50, coins: 15 },
-};
-const studentRewardChallengeDefinitions = {
-  "lesson-step": { cadence: "DAILY", target: 1, ruleKey: "dailyChallenge", manual: false },
-  "practice-set": { cadence: "DAILY", target: 1, ruleKey: "dailyChallenge", manual: false },
-  "study-week": { cadence: "WEEKLY", target: 3, ruleKey: "weeklyChallenge", manual: false },
-  "math-accuracy": { cadence: "WEEKLY", target: 80, ruleKey: "skillChallenge", manual: false },
-  "learning-streak": { cadence: "MONTHLY", target: 7, ruleKey: "learningStreak7", manual: false },
-};
-const studentRewardCatalog = [
-  { id: "avatar-frame", title: "Star avatar frame", detail: "Apply a frame to your in-app profile avatar.", cost: 25 },
-  { id: "study-theme", title: "Ocean study theme", detail: "Apply the ocean color theme to your study workspace.", cost: 40 },
-];
 function studentRewardPeriodKey(cadence, now = new Date()) {
   const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
   if (cadence === "DAILY") return date.toISOString().slice(0, 10);
@@ -5156,9 +5671,75 @@ async function ensureStudentRewardAccount(db, user) {
   );
 }
 
-async function getStudentRewardPolicy(db, tenantId) {
+async function ensureStudentRewardCatalog(db, tenantId) {
+  for (const item of studentRewardCatalogDefaults) {
+    await db.query(
+      `INSERT INTO student_reward_catalog_items(tenant_id,item_id,cost,active)
+       VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id,item_id) DO NOTHING`,
+      [tenantId, item.id, item.cost, item.active],
+    );
+  }
+}
+
+async function getStudentRewardCatalog(db, tenantId) {
+  await ensureStudentRewardCatalog(db, tenantId);
   const result = await db.query(
-    "SELECT rules,parent_approval_required,certificate_previews FROM student_reward_policies WHERE tenant_id=$1",
+    `SELECT item_id,cost,active FROM student_reward_catalog_items
+     WHERE tenant_id=$1 ORDER BY item_id`,
+    [tenantId],
+  );
+  const saved = new Map(result.rows.map((row) => [row.item_id, row]));
+  return studentRewardCatalogDefaults.map((item) => {
+    const row = saved.get(item.id);
+    return { ...item, cost: Number(row?.cost ?? item.cost), active: row?.active ?? item.active };
+  });
+}
+
+async function getGlobalStudentLeaderboard(db, currentUserId = null) {
+  const result = await db.query(
+    `SELECT ranked.id,ranked.display_name,ranked.xp,ranked.weekly_xp,ranked.has_photo,
+            ranked.position,(ranked.id=$1) AS current
+     FROM (
+       SELECT u.id,
+              a.leaderboard_display_name AS display_name,
+              a.xp,
+              COALESCE(SUM(GREATEST(e.xp_delta,0)) FILTER (
+                WHERE e.event_type IN ('earning','challenge_claim')
+                  AND e.created_at >= NOW()-INTERVAL '7 days'
+              ),0)::bigint AS weekly_xp,
+              EXISTS (
+                SELECT 1 FROM uploads photo
+                WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status='clean'
+              ) AS has_photo,
+              ROW_NUMBER() OVER (ORDER BY a.xp DESC,u.id)::integer AS position
+       FROM student_reward_accounts a
+       JOIN users u ON u.id=a.user_id AND u.tenant_id=a.tenant_id AND u.role='student'
+       LEFT JOIN student_reward_events e ON e.user_id=a.user_id AND e.tenant_id=a.tenant_id
+       WHERE a.leaderboard_opt_in=true AND a.leaderboard_photo_opt_in=true
+         AND a.leaderboard_consent_at IS NOT NULL
+         AND u.account_approval_status='approved'
+       GROUP BY u.id,a.leaderboard_display_name,a.xp,u.profile_photo_upload_id
+     ) ranked
+     ORDER BY ranked.position
+     LIMIT 50`,
+    [currentUserId],
+  );
+  return result.rows.map((row) => ({
+    id: Number(row.id),
+    displayName: row.display_name,
+    xp: Number(row.xp),
+    weeklyXp: Number(row.weekly_xp),
+    rank: Number(row.position),
+    hasPhoto: row.has_photo,
+    current: row.current,
+  }));
+}
+
+async function getStudentRewardPolicy(db, tenantId) {
+  await ensureStudentRewardCatalog(db, tenantId);
+  const result = await db.query(
+    `SELECT rules,parent_approval_required,redemption_approval_required,certificate_previews
+     FROM student_reward_policies WHERE tenant_id=$1`,
     [tenantId],
   );
   const saved = result.rows[0];
@@ -5168,8 +5749,10 @@ async function getStudentRewardPolicy(db, tenantId) {
   ]));
   return {
     rules,
-    parentApprovalRequired: saved?.parent_approval_required ?? true,
+    parentApprovalRequired: true,
+    redemptionApprovalRequired: saved?.redemption_approval_required ?? true,
     certificatePreviews: saved?.certificate_previews ?? true,
+    catalog: await getStudentRewardCatalog(db, tenantId),
   };
 }
 
@@ -5299,7 +5882,7 @@ async function awardStudentPracticeAttempt(user, assessmentId, attemptId, autoSc
       `learning-practice:${assessmentId}:${periodKey}`,
       "earning",
       "practiceSet",
-      { label: "Course practice completed", assessmentId, attemptId },
+      { label: "Course practice completed", assessmentId, attemptId, autoScore },
       policy,
     );
     if (recorded) {
@@ -5310,7 +5893,7 @@ async function awardStudentPracticeAttempt(user, assessmentId, attemptId, autoSc
           `learning-practice-pass:${assessmentId}:${periodKey}`,
           "earning",
           "quizPassed",
-          { label: "Course practice passed", assessmentId, attemptId },
+          { label: "Course practice passed", assessmentId, attemptId, autoScore },
           policy,
         );
       }
@@ -5321,11 +5904,14 @@ async function awardStudentPracticeAttempt(user, assessmentId, attemptId, autoSc
           `learning-practice-score:${assessmentId}:${periodKey}`,
           "earning",
           "scoreAbove90",
-          { label: "Course practice score above 90%", assessmentId, attemptId },
+          { label: "Course practice score above 90%", assessmentId, attemptId, autoScore },
           policy,
         );
       }
       await addStudentChallengeProgress(client, user, "practice-set", 1);
+      await addStudentChallengeProgress(client, user, "practice-week", 1);
+      if (autoScore >= 60) await addStudentChallengeProgress(client, user, "practice-pass", 1);
+      if (autoScore >= 90) await addStudentChallengeProgress(client, user, "practice-excellence", 1);
       const weeklyBest = await client.query(
         `SELECT COALESCE(MAX(a.auto_score),0) AS score
          FROM learning_assessment_attempts a
@@ -5348,7 +5934,7 @@ async function awardStudentPracticeAttempt(user, assessmentId, attemptId, autoSc
 
 async function getStudentRewardSnapshot(db, user) {
   await ensureStudentRewardAccount(db, user);
-  const [accountResult, progressResult, eventResult, metricResult, lifetimeChallengeResult, leaderboardResult, policy] = await Promise.all([
+  const [accountResult, progressResult, eventResult, metricResult, lifetimeChallengeResult, redeemedResult, pendingResult, leaderboard, policy] = await Promise.all([
     db.query(
       "SELECT xp,coins,leaderboard_opt_in,active_cosmetic FROM student_reward_accounts WHERE user_id=$1 AND tenant_id=$2",
       [user.id, user.tenant_id],
@@ -5366,7 +5952,11 @@ async function getStudentRewardSnapshot(db, user) {
     db.query(
       `SELECT
          COUNT(*) FILTER (WHERE event_type='earning' AND details->>'label'='Course lesson completed') AS lesson_completions,
-         COUNT(*) FILTER (WHERE event_type='earning' AND details->>'label'='Course practice completed') AS practice_completions
+         COUNT(*) FILTER (WHERE event_type='earning' AND details->>'label'='Course practice completed') AS practice_completions,
+         COUNT(*) FILTER (WHERE event_type='earning' AND details->>'label'='Schoolwork assignment reviewed') AS reviewed_assignments,
+         COUNT(*) FILTER (WHERE event_type='earning' AND details->>'label'='Educator-reviewed family activity') AS reviewed_family_activities,
+         COUNT(*) FILTER (WHERE event_type='earning' AND details->>'label'='Course practice completed'
+           AND NULLIF(details->>'autoScore','')::integer=100) AS perfect_practices
        FROM student_reward_events WHERE user_id=$1 AND tenant_id=$2`,
       [user.id, user.tenant_id],
     ),
@@ -5378,20 +5968,19 @@ async function getStudentRewardSnapshot(db, user) {
       [user.id, user.tenant_id],
     ),
     db.query(
-      `SELECT u.id,u.name,a.xp,
-              COALESCE(SUM(GREATEST(e.xp_delta,0)) FILTER (
-                WHERE e.event_type IN ('earning','challenge_claim')
-                  AND e.created_at >= NOW()-INTERVAL '7 days'
-              ),0)::bigint AS weekly_xp
-       FROM student_reward_accounts a
-       JOIN users u ON u.id=a.user_id AND u.tenant_id=a.tenant_id AND u.role='student'
-       LEFT JOIN student_reward_events e ON e.user_id=a.user_id AND e.tenant_id=a.tenant_id
-       WHERE a.tenant_id=$1 AND a.leaderboard_opt_in=true
-       GROUP BY u.id,u.name,a.xp
-       ORDER BY a.xp DESC,u.name
-       LIMIT 50`,
-      [user.tenant_id],
+      `SELECT DISTINCT details->>'rewardId' AS reward_id
+       FROM student_reward_events
+       WHERE user_id=$1 AND tenant_id=$2 AND event_type='store_redemption'`,
+      [user.id, user.tenant_id],
     ),
+    db.query(
+      `SELECT id,reward_id,cost,status,created_at
+       FROM student_reward_redemptions
+       WHERE learner_id=$1 AND tenant_id=$2 AND status='pending_parent'
+       ORDER BY created_at`,
+      [user.id, user.tenant_id],
+    ),
+    getGlobalStudentLeaderboard(db, user.id),
     getStudentRewardPolicy(db, user.tenant_id),
   ]);
   const account = accountResult.rows[0];
@@ -5407,9 +5996,8 @@ async function getStudentRewardSnapshot(db, user) {
     if (row?.claimed_at) completedChallenges.push(challengeId);
   }
   const events = eventResult.rows;
-  const redeemedRewards = [...new Set(events
-    .filter((event) => event.event_type === "store_redemption")
-    .map((event) => event.details.rewardId))];
+  const redeemedRewards = redeemedResult.rows.map((row) => row.reward_id);
+  const reservedCoins = pendingResult.rows.reduce((total, row) => total + Number(row.cost), 0);
   const certificates = events
     .filter((event) => event.event_type === "challenge_claim" && event.details.certificateTitle)
     .map((event) => ({
@@ -5420,31 +6008,43 @@ async function getStudentRewardSnapshot(db, user) {
     userId: user.id,
     xp: Number(account.xp),
     coins: Number(account.coins),
+    availableCoins: Math.max(0, Number(account.coins) - reservedCoins),
     leaderboardOptIn: account.leaderboard_opt_in,
     activeCosmetic: account.active_cosmetic,
     challengeProgress,
+    challenges: Object.entries(studentRewardChallengeDefinitions).map(([id, definition]) => {
+      const progress = challengeProgress[id];
+      const reward = policy.rules[definition.ruleKey];
+      return {
+        id,
+        ...definition,
+        progress: progress.count,
+        completed: completedChallenges.includes(id),
+        xp: Number(reward.xp),
+        coins: Number(reward.coins),
+      };
+    }),
     completedChallenges,
     lifetimeClaimedChallenges: lifetimeChallengeResult.rows.map((row) => row.challenge_id),
     metrics: {
       lessonCompletions: Number(metricResult.rows[0].lesson_completions),
       practiceCompletions: Number(metricResult.rows[0].practice_completions),
+      reviewedAssignments: Number(metricResult.rows[0].reviewed_assignments),
+      reviewedFamilyActivities: Number(metricResult.rows[0].reviewed_family_activities),
+      perfectPractices: Number(metricResult.rows[0].perfect_practices),
     },
-    leaderboard: leaderboardResult.rows.map((row) => {
-      const nameParts = String(row.name).trim().split(/\s+/).filter(Boolean);
-      const displayName = nameParts.length > 1
-        ? `${nameParts[0]} ${nameParts[nameParts.length - 1][0]}.`
-        : nameParts[0] || "Learner";
-      return {
-        displayName,
-        xp: Number(row.xp),
-        weeklyXp: Number(row.weekly_xp),
-        current: Number(row.id) === Number(user.id),
-      };
-    }),
+    leaderboard,
     redeemedRewards,
+    pendingRedemptions: pendingResult.rows.map((row) => ({
+      id: row.id,
+      rewardId: row.reward_id,
+      cost: Number(row.cost),
+      status: row.status,
+      createdAt: row.created_at,
+    })),
     certificates,
     policy,
-    catalog: studentRewardCatalog,
+    catalog: policy.catalog,
     ledger: events.slice(0, 20).map((event) => ({
       type: event.event_type,
       xpDelta: Number(event.xp_delta),
@@ -5459,12 +6059,16 @@ app.get("/api/student-rewards", authenticate, requireRole("student"), async (req
   res.json(await getStudentRewardSnapshot(pool, req.user));
 });
 
+app.get("/api/student-rewards/leaderboard", authenticate, async (req, res) => {
+  res.json({ learners: await getGlobalStudentLeaderboard(pool, req.user.id) });
+});
+
 app.put("/api/student-rewards/leaderboard-opt-in", authenticate, requireRole("student"), async (req, res) => {
   if (typeof req.body.optIn !== "boolean") {
     return res.status(400).json({ error: "Choose whether to share your leaderboard profile." });
   }
   const policy = await getStudentRewardPolicy(pool, req.user.tenant_id);
-  if (req.body.optIn && policy.parentApprovalRequired) {
+  if (req.body.optIn) {
     return res.status(403).json({ error: "A parent or guardian must provide leaderboard consent." });
   }
   await ensureStudentRewardAccount(pool, req.user);
@@ -5480,7 +6084,12 @@ app.put("/api/student-rewards/leaderboard-opt-in", authenticate, requireRole("st
 app.get("/api/family/leaderboard-consent", authenticate, requireRole("parent"), async (req, res) => {
   const result = await pool.query(
     `SELECT u.id AS learner_id,u.name AS learner_name,
-            COALESCE(a.leaderboard_opt_in,false) AS opted_in
+            COALESCE(a.leaderboard_opt_in AND a.leaderboard_photo_opt_in,false) AS opted_in,
+            COALESCE(a.leaderboard_display_name,'') AS display_name,
+            EXISTS (
+              SELECT 1 FROM uploads photo
+              WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status='clean'
+            ) AS has_profile_photo
      FROM family_links f
      JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id AND u.role='student'
      LEFT JOIN student_reward_accounts a ON a.user_id=u.id AND a.tenant_id=u.tenant_id
@@ -5493,7 +6102,9 @@ app.get("/api/family/leaderboard-consent", authenticate, requireRole("parent"), 
 
 app.put("/api/family/leaderboard-consent/:learnerId", authenticate, requireRole("parent"), async (req, res) => {
   const learnerId = Number(req.params.learnerId);
-  if (!Number.isSafeInteger(learnerId) || learnerId < 1 || typeof req.body.optIn !== "boolean") {
+  const displayName = String(req.body.displayName || "").trim();
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1 || typeof req.body.optIn !== "boolean"
+      || (req.body.optIn && (displayName.length < 2 || displayName.length > 40))) {
     return res.status(400).json({ error: "A valid linked learner and consent choice are required." });
   }
   const client = await pool.connect();
@@ -5512,14 +6123,26 @@ app.put("/api/family/leaderboard-consent/:learnerId", authenticate, requireRole(
       return res.status(404).json({ error: "Active linked learner not found." });
     }
     await client.query(
-      `INSERT INTO student_reward_accounts(user_id,tenant_id,leaderboard_opt_in)
-       VALUES ($1,$2,$3)
+      `INSERT INTO student_reward_accounts(
+         user_id,tenant_id,leaderboard_opt_in,leaderboard_photo_opt_in,leaderboard_display_name,leaderboard_consent_at
+       )
+       VALUES ($1,$2,$3,$3,$4,CASE WHEN $3 THEN NOW() ELSE NULL END)
        ON CONFLICT (user_id) DO UPDATE SET
-         leaderboard_opt_in=EXCLUDED.leaderboard_opt_in,updated_at=NOW()`,
-      [learnerId, req.user.tenant_id, req.body.optIn],
+         leaderboard_opt_in=EXCLUDED.leaderboard_opt_in,
+         leaderboard_photo_opt_in=EXCLUDED.leaderboard_photo_opt_in,
+         leaderboard_display_name=CASE WHEN EXCLUDED.leaderboard_opt_in THEN EXCLUDED.leaderboard_display_name ELSE '' END,
+         leaderboard_consent_at=EXCLUDED.leaderboard_consent_at,
+         updated_at=NOW()`,
+      [learnerId, req.user.tenant_id, req.body.optIn, req.body.optIn ? displayName : ""],
     );
     await client.query("COMMIT");
-    await audit(req, "student_reward.leaderboard_consent", "student_reward_account", String(learnerId), { optIn: req.body.optIn });
+    await audit(req, "student_reward.leaderboard_consent", "student_reward_account", String(learnerId), {
+      optIn: req.body.optIn,
+      displayName: req.body.optIn ? displayName : "",
+      audience: "all_signed_in_users",
+      includesProfilePhoto: req.body.optIn,
+      consentVersion: 1,
+    });
     broadcast({ type: "student-leaderboard-updated", tenantId: req.user.tenant_id });
     broadcast({ type: "student-rewards-updated", userId: learnerId });
     res.json({ learnerId, optedIn: req.body.optIn });
@@ -5558,13 +6181,7 @@ app.post("/api/student-rewards/challenges/:challengeId/claim", authenticate, req
       return res.status(409).json({ error: "This challenge reward has already been claimed for this period." });
     }
     const policy = await getStudentRewardPolicy(client, req.user.tenant_id);
-    const challengeTitles = {
-      "lesson-step": "Finish a lesson",
-      "practice-set": "Try guided practice",
-      "study-week": "Complete study activities",
-      "math-accuracy": "Build practice accuracy",
-      "learning-streak": "Keep a seven-day learning streak",
-    };
+    const challengeTitle = definition.title;
     await addStudentRewardEvent(
       client,
       req.user,
@@ -5572,10 +6189,10 @@ app.post("/api/student-rewards/challenges/:challengeId/claim", authenticate, req
       "challenge_claim",
       definition.ruleKey,
       {
-        label: `Challenge claimed: ${challengeTitles[challengeId]}`,
+        label: `Challenge claimed: ${challengeTitle}`,
         challengeId,
         certificateTitle: policy.certificatePreviews
-          ? `Non-credit challenge completion: ${challengeTitles[challengeId]}`
+          ? `Non-credit challenge completion: ${challengeTitle}`
           : null,
       },
       policy,
@@ -5598,12 +6215,36 @@ app.post("/api/student-rewards/challenges/:challengeId/claim", authenticate, req
 });
 
 app.post("/api/student-rewards/redemptions", authenticate, requireRole("student"), async (req, res) => {
-  const reward = studentRewardCatalog.find((item) => item.id === req.body.rewardId);
+  const reward = studentRewardCatalogDefaults.find((item) => item.id === req.body.rewardId);
   if (!reward) return res.status(400).json({ error: "Choose an available in-app reward." });
   const client = await pool.connect();
+  let redemption;
+  let guardianNotifications = [];
   try {
     await client.query("BEGIN");
     await ensureStudentRewardAccount(client, req.user);
+    await ensureStudentRewardCatalog(client, req.user.tenant_id);
+    const policy = await getStudentRewardPolicy(client, req.user.tenant_id);
+    const linkedGuardians = await client.query(
+      `SELECT guardian_id FROM family_links
+       WHERE tenant_id=$1 AND learner_id=$2 AND revoked_at IS NULL
+       FOR SHARE`,
+      [req.user.tenant_id, req.user.id],
+    );
+    if (policy.redemptionApprovalRequired && !linkedGuardians.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Link an active parent or guardian before requesting an in-app reward." });
+    }
+    const catalogItem = await client.query(
+      `SELECT cost,active FROM student_reward_catalog_items
+       WHERE tenant_id=$1 AND item_id=$2 FOR SHARE`,
+      [req.user.tenant_id, reward.id],
+    );
+    if (!catalogItem.rowCount || !catalogItem.rows[0].active) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "This in-app reward is not currently available." });
+    }
+    const cost = Number(catalogItem.rows[0].cost);
     const account = await client.query(
       "SELECT coins FROM student_reward_accounts WHERE user_id=$1 AND tenant_id=$2 FOR UPDATE",
       [req.user.id, req.user.tenant_id],
@@ -5616,19 +6257,52 @@ app.post("/api/student-rewards/redemptions", authenticate, requireRole("student"
       await client.query("ROLLBACK");
       return res.status(409).json({ error: "This in-app reward has already been redeemed." });
     }
-    if (Number(account.rows[0].coins) < reward.cost) {
+    const openRequest = await client.query(
+      `SELECT 1 FROM student_reward_redemptions
+       WHERE learner_id=$1 AND reward_id=$2 AND status IN ('pending_parent','approved')`,
+      [req.user.id, reward.id],
+    );
+    if (openRequest.rowCount) {
       await client.query("ROLLBACK");
-      return res.status(409).json({ error: "You do not have enough coins for this reward." });
+      return res.status(409).json({ error: "This in-app reward already has a pending or approved request." });
     }
-    await client.query(
-      `INSERT INTO student_reward_events(id,tenant_id,user_id,event_key,event_type,coin_delta,details)
-       VALUES ($1,$2,$3,$4,'store_redemption',$5,$6)`,
-      [crypto.randomUUID(), req.user.tenant_id, req.user.id, `store:${reward.id}`, -reward.cost, { rewardId: reward.id, label: reward.title }],
+    const reserved = await client.query(
+      `SELECT COALESCE(SUM(cost),0)::integer AS coins
+       FROM student_reward_redemptions
+       WHERE learner_id=$1 AND tenant_id=$2 AND status='pending_parent'`,
+      [req.user.id, req.user.tenant_id],
     );
-    await client.query(
-      "UPDATE student_reward_accounts SET coins=coins-$1,active_cosmetic=$2,updated_at=NOW() WHERE user_id=$3 AND tenant_id=$4",
-      [reward.cost, reward.id, req.user.id, req.user.tenant_id],
+    if (Number(account.rows[0].coins) - Number(reserved.rows[0].coins) < cost) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "You do not have enough available coins for this reward." });
+    }
+    const status = policy.redemptionApprovalRequired ? "pending_parent" : "approved";
+    const inserted = await client.query(
+      `INSERT INTO student_reward_redemptions(id,tenant_id,learner_id,reward_id,cost,status,reviewed_at)
+       VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $6='approved' THEN NOW() ELSE NULL END)
+       RETURNING id,status`,
+      [crypto.randomUUID(), req.user.tenant_id, req.user.id, reward.id, cost, status],
     );
+    if (status === "approved") {
+      await client.query(
+        `INSERT INTO student_reward_events(id,tenant_id,user_id,event_key,event_type,coin_delta,details)
+         VALUES ($1,$2,$3,$4,'store_redemption',$5,$6)`,
+        [crypto.randomUUID(), req.user.tenant_id, req.user.id, `store:${reward.id}`, -cost, { rewardId: reward.id, label: reward.title }],
+      );
+      await client.query(
+        "UPDATE student_reward_accounts SET coins=coins-$1,active_cosmetic=$2,updated_at=NOW() WHERE user_id=$3 AND tenant_id=$4",
+        [cost, reward.id, req.user.id, req.user.tenant_id],
+      );
+    } else {
+      guardianNotifications = (await client.query(
+        `INSERT INTO notifications(user_id,title,body)
+         SELECT guardian_id,$2,$3 FROM family_links
+         WHERE tenant_id=$4 AND learner_id=$1 AND revoked_at IS NULL
+         RETURNING id,user_id,title,body,read_at,created_at`,
+        [req.user.id, "Student reward approval requested", `${req.user.name} requested ${reward.title} for ${cost} coins.` , req.user.tenant_id],
+      )).rows;
+    }
+    redemption = { ...inserted.rows[0], rewardId: reward.id, cost };
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
@@ -5636,14 +6310,26 @@ app.post("/api/student-rewards/redemptions", authenticate, requireRole("student"
   } finally {
     client.release();
   }
-  await audit(req, "student_reward.redeem", "student_reward_account", String(req.user.id), { rewardId: reward.id, cost: reward.cost });
+  await audit(req, "student_reward.redemption.request", "student_reward_redemption", redemption.id, {
+    rewardId: reward.id,
+    cost: redemption.cost,
+    status: redemption.status,
+  });
+  for (const notification of guardianNotifications) {
+    broadcast({ type: "notification", userId: notification.user_id, notification });
+    broadcast({ type: "student-reward-redemption-updated", userId: notification.user_id });
+  }
   broadcastStudentRewardChange(req.user);
-  res.json(await getStudentRewardSnapshot(pool, req.user));
+  res.status(201).json({
+    redemption,
+    message: redemption.status === "pending_parent" ? "Waiting for parent or guardian approval." : "In-app reward unlocked.",
+    snapshot: await getStudentRewardSnapshot(pool, req.user),
+  });
 });
 
 app.put("/api/student-rewards/active-unlock", authenticate, requireRole("student"), async (req, res) => {
   const rewardId = String(req.body.rewardId || "");
-  if (rewardId !== "none" && !studentRewardCatalog.some((reward) => reward.id === rewardId)) {
+  if (rewardId !== "none" && !studentRewardCatalogDefaults.some((reward) => reward.id === rewardId)) {
     return res.status(400).json({ error: "Choose an available in-app reward." });
   }
   await ensureStudentRewardAccount(pool, req.user);
@@ -5669,30 +6355,194 @@ app.get("/api/student-rewards/policy", authenticate, requireRole("admin"), async
 });
 
 app.put("/api/student-rewards/policy", authenticate, requireRole("admin"), async (req, res) => {
-  const rules = req.body.rules;
-  if (!rules || typeof rules !== "object" || Array.isArray(rules)
-      || Object.keys(rules).length !== Object.keys(studentRewardRuleDefaults).length
-      || Object.keys(studentRewardRuleDefaults).some((key) => {
-        const rule = rules[key];
-        return !rule || !Number.isInteger(rule.xp) || rule.xp < 0 || rule.xp > 1000
-          || !Number.isInteger(rule.coins) || rule.coins < 0 || rule.coins > 500;
-      })
-      || typeof req.body.parentApprovalRequired !== "boolean"
-      || typeof req.body.certificatePreviews !== "boolean") {
-    return res.status(400).json({ error: "Enter valid whole-number reward values and privacy settings." });
+  const policy = normalizeStudentRewardPolicy(req.body);
+  if (!policy) {
+    return res.status(400).json({ error: "Enter valid earning rules, approval settings, and in-app catalog values." });
   }
-  await pool.query(
-    `INSERT INTO student_reward_policies(tenant_id,rules,parent_approval_required,certificate_previews,updated_by,updated_at)
-     VALUES ($1,$2,$3,$4,$5,NOW())
-     ON CONFLICT (tenant_id) DO UPDATE SET rules=EXCLUDED.rules,
-       parent_approval_required=EXCLUDED.parent_approval_required,
-       certificate_previews=EXCLUDED.certificate_previews,
-       updated_by=EXCLUDED.updated_by,updated_at=NOW()`,
-    [req.user.tenant_id, rules, req.body.parentApprovalRequired, req.body.certificatePreviews, req.user.id],
-  );
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `INSERT INTO student_reward_policies(
+         tenant_id,rules,parent_approval_required,redemption_approval_required,certificate_previews,updated_by,updated_at
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,NOW())
+       ON CONFLICT (tenant_id) DO UPDATE SET rules=EXCLUDED.rules,
+         parent_approval_required=EXCLUDED.parent_approval_required,
+         redemption_approval_required=EXCLUDED.redemption_approval_required,
+         certificate_previews=EXCLUDED.certificate_previews,
+         updated_by=EXCLUDED.updated_by,updated_at=NOW()`,
+      [
+        req.user.tenant_id,
+        policy.rules,
+        policy.parentApprovalRequired,
+        policy.redemptionApprovalRequired,
+        policy.certificatePreviews,
+        req.user.id,
+      ],
+    );
+    for (const item of policy.catalog) {
+      await client.query(
+        `INSERT INTO student_reward_catalog_items(tenant_id,item_id,cost,active,updated_by,updated_at)
+         VALUES ($1,$2,$3,$4,$5,NOW())
+         ON CONFLICT (tenant_id,item_id) DO UPDATE SET cost=EXCLUDED.cost,active=EXCLUDED.active,
+           updated_by=EXCLUDED.updated_by,updated_at=NOW()`,
+        [req.user.tenant_id, item.id, item.cost, item.active, req.user.id],
+      );
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
   await audit(req, "student_reward.policy.update", "student_reward_policy", String(req.user.tenant_id));
   broadcast({ type: "student-rewards-policy-updated", tenantId: req.user.tenant_id });
   res.json(await getStudentRewardPolicy(pool, req.user.tenant_id));
+});
+
+app.get("/api/family/student-reward-redemptions", authenticate, requireRole("parent"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT r.id,r.reward_id,r.cost,r.status,r.review_note,r.created_at,r.reviewed_at,
+            learner.id AS learner_id,learner.name AS learner_name
+     FROM student_reward_redemptions r
+     JOIN family_links f ON f.tenant_id=r.tenant_id AND f.learner_id=r.learner_id
+       AND f.guardian_id=$2 AND f.revoked_at IS NULL
+     JOIN users learner ON learner.id=r.learner_id AND learner.tenant_id=r.tenant_id
+     WHERE r.tenant_id=$1 AND r.status IN ('pending_parent','approved','rejected')
+     ORDER BY CASE WHEN r.status='pending_parent' THEN 0 ELSE 1 END,r.created_at DESC
+     LIMIT 50`,
+    [req.user.tenant_id, req.user.id],
+  );
+  const titles = new Map(studentRewardCatalogDefaults.map((item) => [item.id, item.title]));
+  res.json({
+    redemptions: result.rows.map((row) => ({
+      ...row,
+      reward_title: titles.get(row.reward_id) || "In-app reward",
+      cost: Number(row.cost),
+    })),
+  });
+});
+
+app.patch("/api/family/student-reward-redemptions/:redemptionId", authenticate, requireRole("parent"), async (req, res) => {
+  if (!isUuid(req.params.redemptionId)) return res.status(400).json({ error: "A valid reward request is required." });
+  const decision = String(req.body.decision || "");
+  const note = typeof req.body.note === "string" ? req.body.note.trim() : "";
+  if (!["approved", "rejected"].includes(decision) || note.length > 500) {
+    return res.status(400).json({ error: "Choose approve or reject and keep the note within 500 characters." });
+  }
+  const client = await pool.connect();
+  let saved;
+  try {
+    await client.query("BEGIN");
+    const activeLink = await client.query(
+      `SELECT id FROM family_links
+       WHERE tenant_id=$1 AND guardian_id=$2 AND revoked_at IS NULL
+         AND learner_id=(
+           SELECT learner_id FROM student_reward_redemptions
+           WHERE id=$3 AND tenant_id=$1
+         )
+       FOR UPDATE`,
+      [req.user.tenant_id, req.user.id, req.params.redemptionId],
+    );
+    if (!activeLink.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Active linked learner reward request not found." });
+    }
+    const request = await client.query(
+      `SELECT r.id,r.learner_id,r.reward_id,r.cost,r.status,learner.name AS learner_name
+       FROM student_reward_redemptions r
+       JOIN family_links f ON f.tenant_id=r.tenant_id AND f.learner_id=r.learner_id
+         AND f.guardian_id=$2 AND f.revoked_at IS NULL
+       JOIN users learner ON learner.id=r.learner_id AND learner.tenant_id=r.tenant_id
+       WHERE r.id=$1 AND r.tenant_id=$3
+       FOR UPDATE OF r`,
+      [req.params.redemptionId, req.user.id, req.user.tenant_id],
+    );
+    if (!request.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Active linked learner reward request not found." });
+    }
+    const row = request.rows[0];
+    if (row.status !== "pending_parent") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "This reward request has already been reviewed." });
+    }
+    if (decision === "approved") {
+      const account = await client.query(
+        "SELECT coins FROM student_reward_accounts WHERE user_id=$1 AND tenant_id=$2 FOR UPDATE",
+        [row.learner_id, req.user.tenant_id],
+      );
+      if (!account.rowCount || Number(account.rows[0].coins) < Number(row.cost)) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: "The learner no longer has enough coins to approve this request." });
+      }
+      const event = await client.query(
+        `INSERT INTO student_reward_events(id,tenant_id,user_id,event_key,event_type,coin_delta,details)
+         VALUES ($1,$2,$3,$4,'store_redemption',$5,$6)
+         ON CONFLICT (user_id,event_key) DO NOTHING RETURNING id`,
+        [
+          crypto.randomUUID(),
+          req.user.tenant_id,
+          row.learner_id,
+          `store:${row.reward_id}`,
+          -Number(row.cost),
+          { rewardId: row.reward_id, label: studentRewardCatalogDefaults.find((item) => item.id === row.reward_id)?.title || "In-app reward" },
+        ],
+      );
+      if (!event.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: "This in-app reward has already been unlocked." });
+      }
+      await client.query(
+        "UPDATE student_reward_accounts SET coins=coins-$1,active_cosmetic=$2,updated_at=NOW() WHERE user_id=$3 AND tenant_id=$4",
+        [row.cost, row.reward_id, row.learner_id, req.user.tenant_id],
+      );
+    }
+    const updated = await client.query(
+      `UPDATE student_reward_redemptions
+       SET status=$1,reviewed_by=$2,reviewed_at=NOW(),review_note=$3,updated_at=NOW()
+       WHERE id=$4 RETURNING id,status`,
+      [decision, req.user.id, note, row.id],
+    );
+    const notification = await client.query(
+      `INSERT INTO notifications(user_id,title,body)
+       VALUES ($1,$2,$3) RETURNING id,user_id,title,body,read_at,created_at`,
+      [
+        row.learner_id,
+        decision === "approved" ? "In-app reward approved" : "In-app reward request declined",
+        `${studentRewardCatalogDefaults.find((item) => item.id === row.reward_id)?.title || "Your reward"} was ${decision}${note ? `: ${note}` : "."}`,
+      ],
+    );
+    const guardians = await client.query(
+      `SELECT guardian_id FROM family_links
+       WHERE tenant_id=$1 AND learner_id=$2 AND revoked_at IS NULL`,
+      [req.user.tenant_id, row.learner_id],
+    );
+    await client.query("COMMIT");
+    saved = {
+      redemption: updated.rows[0],
+      learnerId: Number(row.learner_id),
+      notification: notification.rows[0],
+      guardianIds: guardians.rows.map((item) => Number(item.guardian_id)),
+    };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, `student_reward.redemption.${decision}`, "student_reward_redemption", req.params.redemptionId, {
+    learnerId: saved.learnerId,
+    note,
+  });
+  broadcast({ type: "notification", userId: saved.learnerId, notification: saved.notification });
+  broadcast({ type: "student-rewards-updated", userId: saved.learnerId });
+  for (const guardianId of saved.guardianIds) {
+    broadcast({ type: "student-reward-redemption-updated", userId: guardianId });
+  }
+  res.json(saved);
 });
 
 async function findAccessibleLiveClass(classId, user) {
@@ -6984,6 +7834,215 @@ app.get("/api/academy/curriculum-objectives", authenticate, requireRole("content
     [req.user.tenant_id],
   );
   res.json({ objectives: result.rows });
+});
+
+app.get("/api/academy/curricula", authenticate, requireRole("content", "admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT entry.id,entry.board,entry.curriculum,entry.grade,entry.academic_year,
+            entry.subjects,entry.syllabus_url,entry.source_label,entry.source_url,
+            entry.source_upload_id,entry.status,entry.created_by,entry.reviewer_note,entry.created_at,entry.updated_at,
+            author.name AS author_name,reviewer.name AS reviewer_name
+     FROM curriculum_catalog_entries entry
+     JOIN users author ON author.id=entry.created_by
+     LEFT JOIN users reviewer ON reviewer.id=entry.reviewer_id
+     WHERE entry.tenant_id=$1
+     ORDER BY entry.updated_at DESC,entry.board,entry.grade
+     LIMIT 500`,
+    [req.user.tenant_id],
+  );
+  res.json({ curricula: result.rows });
+});
+
+app.get("/api/academy/curricula/catalog", authenticate, requireRole("parent", "student", "teacher", "tutor", "content", "admin", "system"), async (req, res) => {
+  const result = await pool.query(
+    `SELECT id,board,curriculum,grade,academic_year,subjects,syllabus_url,
+            source_label,source_url
+     FROM curriculum_catalog_entries
+     WHERE tenant_id=$1 AND status='approved'
+     ORDER BY board,curriculum,grade,academic_year`,
+    [req.user.tenant_id],
+  );
+  res.json({ curricula: result.rows });
+});
+
+async function saveCurriculumDrafts(req, curricula, file = null) {
+  const client = await pool.connect();
+  const saved = [];
+  let sourceUploadId = null;
+  try {
+    await client.query("BEGIN");
+    if (file) {
+      const extension = path.extname(path.basename(String(file.originalname).replaceAll("\\", "/"))).toLowerCase();
+      const mimeTypes = {
+        ".csv": "text/csv",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".pdf": "application/pdf",
+      };
+      const originalName = path.basename(String(file.originalname).replaceAll("\\", "/"))
+        .replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 180) || `curriculum${extension}`;
+      const uploadResult = await client.query(
+        `INSERT INTO uploads (user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+         VALUES ($1,$2,$3,$4,$5,$6,'clean') RETURNING id`,
+        [req.user.id, req.user.tenant_id, originalName, file.filename, mimeTypes[extension], file.size],
+      );
+      sourceUploadId = uploadResult.rows[0].id;
+    }
+    for (const curriculum of curricula) {
+      const result = await client.query(
+        `INSERT INTO curriculum_catalog_entries
+           (id,tenant_id,board,curriculum,grade,academic_year,subjects,
+            syllabus_url,source_label,source_url,source_upload_id,created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12)
+         ON CONFLICT (tenant_id,board,curriculum,grade,academic_year)
+         DO UPDATE SET subjects=EXCLUDED.subjects,syllabus_url=EXCLUDED.syllabus_url,
+           source_label=EXCLUDED.source_label,source_url=EXCLUDED.source_url,
+           source_upload_id=EXCLUDED.source_upload_id,
+           status='pending_review',reviewer_id=NULL,reviewer_note='',reviewed_at=NULL,
+           updated_at=NOW()
+         WHERE curriculum_catalog_entries.created_by=EXCLUDED.created_by
+         RETURNING id,status`,
+        [crypto.randomUUID(), req.user.tenant_id, curriculum.board, curriculum.curriculum,
+          curriculum.grade, curriculum.academicYear, JSON.stringify(curriculum.subjects),
+          curriculum.syllabusUrl, curriculum.sourceLabel, curriculum.sourceUrl, sourceUploadId, req.user.id],
+      );
+      if (!result.rowCount) {
+        const error = new Error("A matching curriculum entry belongs to another author in this tenant.");
+        error.code = "CURRICULUM_IMPORT_CONFLICT";
+        throw error;
+      }
+      saved.push(result.rows[0]);
+    }
+    await client.query("COMMIT");
+    return { saved, sourceUploadId };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+app.get("/api/academy/curricula/:curriculumId/source", authenticate, requireRole("content", "admin", "system"), async (req, res, next) => {
+  if (!isLearningUuid(req.params.curriculumId)) return res.status(400).json({ error: "A valid curriculum catalog entry is required." });
+  const result = await pool.query(
+    `SELECT upload.original_name,upload.stored_name,upload.mime_type
+     FROM curriculum_catalog_entries entry
+     JOIN uploads upload ON upload.id=entry.source_upload_id
+     WHERE entry.id=$1 AND entry.tenant_id=$2 AND upload.scan_status='clean'`,
+    [req.params.curriculumId, req.user.tenant_id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "No scanned source document is available for this curriculum entry." });
+  res.set("X-Content-Type-Options", "nosniff");
+  res.set("Cache-Control", "private, no-store");
+  res.download(path.join(uploadDirectory, path.basename(result.rows[0].stored_name)), result.rows[0].original_name, (error) => {
+    if (error && !res.headersSent) next(error);
+  });
+});
+
+app.post(
+  "/api/academy/curricula/import",
+  authenticate,
+  requireRole("content", "admin", "system"),
+  upload.single("file"),
+  scanUploadedFiles,
+  async (req, res) => {
+    const file = req.file;
+    if (!file) return res.status(400).json({ error: "Choose a curriculum CSV, XLSX, or PDF file to import." });
+    const extension = path.extname(path.basename(String(file.originalname).replaceAll("\\", "/"))).toLowerCase();
+    let retained = false;
+    try {
+      const metadata = Object.fromEntries(
+        ["board", "curriculum", "grade", "academicYear", "syllabusUrl", "sourceLabel", "sourceUrl"]
+          .map((field) => [field, typeof req.body[field] === "string" ? req.body[field].trim() : ""]),
+      );
+      const parsed = await normalizeCurriculumUpload(await fs.promises.readFile(file.path), extension, metadata);
+      const result = await saveCurriculumDrafts(req, parsed.curricula, file);
+      retained = true;
+      await audit(req, "academy.curriculum_catalog.import", "curriculum_catalog_entry", null, {
+        entryCount: result.saved.length,
+        subjectCount: parsed.curricula.reduce((total, item) => total + item.subjects.length, 0),
+        format: parsed.format,
+        sourceUploadId: result.sourceUploadId,
+      });
+      broadcast({ type: "academy-curriculum-catalog-updated", tenantId: req.user.tenant_id });
+      res.status(201).json({
+        curricula: result.saved,
+        message: `${result.saved.length} curriculum-grade entries saved for independent review. The malware-scanned source file is retained for authorized reviewers; entries are not visible to families until approved.`,
+      });
+    } catch (error) {
+      if (error.code === "CURRICULUM_IMPORT_CONFLICT") {
+        return res.status(409).json({ error: error.message });
+      }
+      if (error.name === "CurriculumImportError") {
+        return res.status(400).json({ error: error.message });
+      }
+      throw error;
+    } finally {
+      if (!retained) await fs.promises.rm(file.path, { force: true });
+    }
+  },
+);
+
+app.post(
+  "/api/academy/curricula/sync-stbb",
+  authenticate,
+  requireRole("content", "admin", "system"),
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 3,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    message: { error: "STBB catalog sync is limited to 3 attempts every 15 minutes." },
+  }),
+  async (req, res) => {
+    let curricula;
+    let result;
+    try {
+      curricula = await fetchStbbCurriculumDrafts();
+      result = await saveCurriculumDrafts(req, curricula);
+    } catch (error) {
+      if (error.code === "CURRICULUM_IMPORT_CONFLICT") {
+        return res.status(409).json({ error: error.message });
+      }
+      console.error("STBB curriculum sync failed.", error);
+      return res.status(502).json({ error: "Unable to complete the STBB catalog sync. No entries were imported; try again later." });
+    }
+    await audit(req, "academy.curriculum_catalog.sync_stbb", "curriculum_catalog_entry", null, {
+      entryCount: result.saved.length,
+      subjectCount: curricula.reduce((total, item) => total + item.subjects.length, 0),
+    });
+    broadcast({ type: "academy-curriculum-catalog-updated", tenantId: req.user.tenant_id });
+    res.status(201).json({
+      curricula: result.saved,
+      message: `${result.saved.length} STBB grade entries saved for independent review. Verify the official titles and medium before approval.`,
+    });
+  },
+);
+
+app.post("/api/academy/curricula/:curriculumId/review", authenticate, requireRole("content", "admin", "system"), async (req, res) => {
+  if (!isLearningUuid(req.params.curriculumId)) return res.status(400).json({ error: "A valid curriculum catalog entry is required." });
+  const decision = String(req.body.decision || "");
+  const reviewerNote = learningText(req.body.reviewerNote, 2000);
+  const statuses = { approve: "approved", request_changes: "revision_requested", reject: "rejected" };
+  if (!statuses[decision] || !reviewerNote) {
+    return res.status(400).json({ error: "Choose approve, request changes, or reject and provide a review note." });
+  }
+  const result = await pool.query(
+    `UPDATE curriculum_catalog_entries
+     SET status=$1,reviewer_id=$2,reviewer_note=$3,reviewed_at=NOW(),updated_at=NOW()
+     WHERE id=$4 AND tenant_id=$5 AND created_by<>$2
+       AND status IN ('pending_review','revision_requested','rejected')
+     RETURNING id,status,reviewer_note,updated_at`,
+    [statuses[decision], req.user.id, reviewerNote, req.params.curriculumId, req.user.tenant_id],
+  );
+  if (!result.rowCount) {
+    return res.status(404).json({ error: "Entry not found, or an independent reviewer is required." });
+  }
+  await audit(req, "academy.curriculum_catalog.review", "curriculum_catalog_entry", req.params.curriculumId, {
+    status: result.rows[0].status,
+  });
+  broadcast({ type: "academy-curriculum-catalog-updated", tenantId: req.user.tenant_id });
+  res.json({ curriculum: result.rows[0] });
 });
 
 app.post("/api/academy/curriculum-objectives", authenticate, requireRole("content", "teacher", "tutor", "admin", "system"), async (req, res) => {
@@ -8504,23 +9563,6 @@ app.post(
          RETURNING id,user_id,title,body,read_at,created_at`,
         [item.id, "Learner submitted schoolwork", `${req.user.name} submitted ${item.title}.`],
       );
-      let rewardRecorded = false;
-      if (item.kind === "assignment") {
-        await ensureStudentRewardAccount(client, req.user);
-        await client.query(
-          "SELECT user_id FROM student_reward_accounts WHERE user_id=$1 AND tenant_id=$2 FOR UPDATE",
-          [req.user.id, req.user.tenant_id],
-        );
-        rewardRecorded = await addStudentRewardEvent(
-          client,
-          req.user,
-          `schoolwork-assignment:${item.id}`,
-          "earning",
-          "assignmentComplete",
-          { label: "Schoolwork assignment submitted", itemId: item.id, submissionId },
-          await getStudentRewardPolicy(client, req.user.tenant_id),
-        );
-      }
       await client.query("COMMIT");
       inTransaction = false;
       keepFiles = true;
@@ -8529,8 +9571,7 @@ app.post(
         broadcast({ type: "notification", userId: notification.user_id, notification });
       }
       broadcast({ type: "schoolwork-updated", tenantId: req.user.tenant_id });
-      if (rewardRecorded) broadcastStudentRewardChange(req.user);
-      res.status(201).json({ submission: { id: submissionId, itemId: item.id, status: "submitted", submissionNumber }, rewardRecorded });
+      res.status(201).json({ submission: { id: submissionId, itemId: item.id, status: "submitted", submissionNumber } });
     } catch (error) {
       if (client && inTransaction) await client.query("ROLLBACK");
       throw error;
@@ -8567,7 +9608,7 @@ app.post("/api/schoolwork/submissions/:submissionId/review", authenticate, requi
   try {
     await client.query("BEGIN");
     const result = await client.query(
-      `SELECT s.id,s.item_id,s.learner_id,s.status,i.course_id,i.title,i.max_score,i.rubric_criteria
+      `SELECT s.id,s.item_id,s.learner_id,s.status,i.course_id,i.kind,i.title,i.max_score,i.rubric_criteria
        FROM schoolwork_submissions s
        JOIN schoolwork_items i ON i.id=s.item_id AND i.tenant_id=$2
        WHERE s.id=$1
@@ -8621,6 +9662,25 @@ app.post("/api/schoolwork/submissions/:submissionId/review", authenticate, requi
        RETURNING id,item_id,learner_id,status,score,rubric_scores,feedback,reviewed_at`,
       [decision, score, JSON.stringify(rubricScores), feedback, req.user.id, submissionId],
     );
+    let rewardRecorded = false;
+    if (decision === "graded" && submission.kind === "assignment") {
+      const learner = { id: Number(submission.learner_id), tenant_id: req.user.tenant_id };
+      await ensureStudentRewardAccount(client, learner);
+      await client.query(
+        "SELECT user_id FROM student_reward_accounts WHERE user_id=$1 AND tenant_id=$2 FOR UPDATE",
+        [learner.id, learner.tenant_id],
+      );
+      rewardRecorded = await addStudentRewardEvent(
+        client,
+        learner,
+        `schoolwork-assignment-reviewed:${submissionId}`,
+        "earning",
+        "assignmentComplete",
+        { label: "Schoolwork assignment reviewed", itemId: submission.item_id, submissionId },
+        await getStudentRewardPolicy(client, learner.tenant_id),
+      );
+      if (rewardRecorded) await addStudentChallengeProgress(client, learner, "assignment-week", 1);
+    }
     const notifications = await client.query(
       `INSERT INTO notifications(user_id,title,body)
        SELECT targets.user_id,$2,$3 FROM (
@@ -8640,6 +9700,9 @@ app.post("/api/schoolwork/submissions/:submissionId/review", authenticate, requi
     await audit(req, "schoolwork.submission.review", "schoolwork_submission", submissionId, { decision, score });
     for (const notification of notifications.rows) {
       broadcast({ type: "notification", userId: notification.user_id, notification });
+    }
+    if (rewardRecorded) {
+      broadcastStudentRewardChange({ id: Number(submission.learner_id), tenant_id: req.user.tenant_id });
     }
     broadcast({ type: "schoolwork-updated", tenantId: req.user.tenant_id });
     res.json({ submission: reviewed.rows[0] });
@@ -9509,39 +10572,136 @@ app.get("/api/family/learners", authenticate, requireRole("parent"), async (req,
   const result = await pool.query(
     `SELECT f.id,f.relationship,f.consent_recorded_at,f.created_at,
        u.id AS learner_id,u.name AS learner_name,u.email AS learner_email,
-       u.account_approval_status,u.email_verified_at
+       u.account_approval_status,u.email_verified_at,
+       (u.profile_photo_upload_id IS NOT NULL) AS has_profile_photo,
+       a.profile,
+       COALESCE(
+         json_agg(json_build_object(
+           'id',c.id,'title',c.title,'issuingOrganization',c.issuing_organization,
+           'issueDate',c.issue_date,'downloadUrl','/api/student-profile-certificates/'||c.id
+         )) FILTER (WHERE c.id IS NOT NULL),
+         '[]'::json
+       ) AS certificates
      FROM family_links f
      JOIN users u ON u.id=f.learner_id
+     LEFT JOIN family_account_applications a ON a.user_id=u.id AND a.role='student'
+     LEFT JOIN student_profile_certificates c ON c.student_id=u.id AND c.tenant_id=f.tenant_id
      WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.revoked_at IS NULL
+     GROUP BY f.id,u.id,a.profile
      ORDER BY f.created_at DESC`,
     [req.user.tenant_id, req.user.id],
   );
-  res.json({ learners: result.rows });
+  res.json({
+    learners: result.rows.map((learner) => ({
+      ...learner,
+      profile: learner.profile && {
+        ...learner.profile,
+        age: calculateAge(learner.profile.dateOfBirth),
+      },
+    })),
+  });
 });
 
-app.post("/api/family/learners", authenticate, requireRole("parent"), async (req, res) => {
+app.post("/api/family/learners", authenticate, requireRole("parent"), upload.fields([
+  { name: "profilePhoto", maxCount: 1 },
+  { name: "certificateFiles", maxCount: 5 },
+]), scanUploadedFiles, async (req, res) => {
   const name = String(req.body.name || "").trim();
   const email = String(req.body.email || "").trim().toLowerCase();
   const password = String(req.body.password || "");
   const relationship = String(req.body.relationship || "");
+  const uploaded = Object.values(req.files || {}).flat();
+  const profilePhoto = req.files?.profilePhoto?.[0];
+  const certificateFiles = req.files?.certificateFiles || [];
+  const discardUploads = () => uploaded.forEach((file) => fs.rmSync(file.path, { force: true }));
+  let profile = normalizeStudentProfile(req.body);
+  const curriculumEntryId = String(req.body.curriculumEntryId || "").trim();
+  const certificateTitle = String(req.body.certificateTitle || "").trim();
+  const certificateIssuer = String(req.body.certificateIssuer || "").trim();
+  const issueDate = String(req.body.certificateIssueDate || "").trim();
+  let validPhoto;
+  let validCertificates;
+  try {
+    validPhoto = !profilePhoto || (
+      ["image/jpeg", "image/png"].includes(profilePhoto.mimetype)
+      && [".jpg", ".jpeg", ".png"].includes(path.extname(profilePhoto.originalname).toLowerCase())
+      && isAcceptedEducatorDocument(profilePhoto)
+    );
+    validCertificates = certificateFiles.every((file) => (
+      ["application/pdf", "image/jpeg", "image/png"].includes(file.mimetype)
+      && isAcceptedEducatorDocument(file)
+    ));
+  } catch (error) {
+    discardUploads();
+    throw error;
+  }
+  if (curriculumEntryId) {
+    try {
+      const curriculum = isUuid(curriculumEntryId)
+        ? await pool.query(
+          `SELECT id,board,curriculum,grade,academic_year,subjects
+           FROM curriculum_catalog_entries
+           WHERE id=$1 AND tenant_id=$2 AND status='approved'`,
+          [curriculumEntryId, req.user.tenant_id],
+        )
+        : { rows: [] };
+      const selectedSubjects = [].concat(req.body.selectedSubjects || [])
+        .map((subject) => String(subject).trim())
+        .filter(Boolean);
+      const approvedSubjects = Array.isArray(curriculum.rows[0]?.subjects)
+        ? curriculum.rows[0].subjects.map((subject) => typeof subject === "string" ? subject : subject?.subject || subject?.name).filter(Boolean)
+        : [];
+      if (!curriculum.rowCount || !selectedSubjects.length
+          || selectedSubjects.some((subject) => !approvedSubjects.includes(subject))) {
+        profile = null;
+      } else {
+        profile = normalizeStudentProfile({
+          ...req.body,
+          board: curriculum.rows[0].board,
+          curriculum: curriculum.rows[0].curriculum,
+          grade: curriculum.rows[0].grade,
+          academicYear: curriculum.rows[0].academic_year,
+          subjects: selectedSubjects.join(","),
+        });
+        if (profile) {
+          profile.academicProfile.catalogEntryId = curriculum.rows[0].id;
+          profile.academicProfile.source = "approved-catalog";
+        }
+      }
+    } catch (error) {
+      discardUploads();
+      throw error;
+    }
+  }
   if (!name || name.length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
       || email.length > 254 || password.length < 8
       || !["Parent", "Legal guardian", "Caregiver"].includes(relationship)
-      || req.body.guardianConsent !== true) {
+      || req.body.guardianConsent !== "true" || !profile || !validPhoto || !validCertificates
+      || certificateTitle.length > 120 || certificateIssuer.length > 120
+      || (!certificateFiles.length && (certificateTitle || certificateIssuer || issueDate))
+      || (issueDate && !normalizeDateOfBirth(issueDate))) {
+    discardUploads();
     return res.status(400).json({
-      error: "Enter the learner name, a valid email, an 8-character password, relationship, and guardian consent.",
+      error: "Enter valid learner, date-of-birth, education, and account details. Confirm guardian authorization; use a valid JPG/PNG photo and PDF/JPG/PNG certificate.",
     });
   }
-  const existing = await pool.query(
-    `SELECT a.id AS application_id,a.status,u.email,u.role,a.guardian_id
-     FROM users u LEFT JOIN family_account_applications a ON a.user_id=u.id
-     WHERE lower(u.email)=lower($1)`,
-    [email],
-  );
+  let existing;
+  try {
+    existing = await pool.query(
+      `SELECT a.id AS application_id,a.status,u.email,u.role,a.guardian_id
+       FROM users u LEFT JOIN family_account_applications a ON a.user_id=u.id
+       WHERE lower(u.email)=lower($1)`,
+      [email],
+    );
+  } catch (error) {
+    discardUploads();
+    throw error;
+  }
   if (existing.rowCount) {
     const pending = existing.rows[0];
     if (pending.role === "student" && pending.status === "pending_verification"
         && Number(pending.guardian_id) === req.user.id && pending.application_id) {
+      discardUploads();
       return res.json({
         applicationId: pending.application_id,
         status: pending.status,
@@ -9551,11 +10711,19 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
         message: "Student email verification is already pending. Re-enter the details to continue the same application.",
       });
     }
+    discardUploads();
     return res.status(409).json({ error: "An account with this email already exists." });
   }
   const applicationId = crypto.randomUUID();
   const emailCode = createEducatorOtp();
-  const client = await pool.connect();
+  let client;
+  try {
+    client = await pool.connect();
+  } catch (error) {
+    discardUploads();
+    throw error;
+  }
+  let committed = false;
   try {
     await client.query("BEGIN");
     const passwordHash = await bcrypt.hash(password, 10);
@@ -9565,15 +10733,81 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
        RETURNING id,name,email,role,tenant_id,created_at`,
       [name, email, passwordHash, req.user.tenant_id],
     );
+    const storedProfile = {
+      dateOfBirth: profile.dateOfBirth,
+      academicProfile: profile.academicProfile,
+      hasProfilePhoto: Boolean(profilePhoto),
+      leaderboardDisplayName: profile.leaderboardOptIn ? profile.leaderboardDisplayName : "",
+      leaderboardConsentVersion: profile.leaderboardOptIn ? 1 : null,
+    };
+    if (profilePhoto) {
+      const photoUpload = await client.query(
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+         VALUES ($1,$2,$3,$4,$5,$6,'clean') RETURNING id`,
+        [
+          req.user.id,
+          req.user.tenant_id,
+          safeUploadedOriginalName(profilePhoto),
+          profilePhoto.filename,
+          profilePhoto.mimetype,
+          profilePhoto.size,
+        ],
+      );
+      await client.query("UPDATE users SET profile_photo_upload_id=$1 WHERE id=$2", [
+        photoUpload.rows[0].id,
+        learner.rows[0].id,
+      ]);
+    }
     await client.query(
       "INSERT INTO tenant_memberships(tenant_id,user_id,role) VALUES ($1,$2,'student')",
       [req.user.tenant_id, learner.rows[0].id],
     );
     await client.query(
-      `INSERT INTO family_account_applications(id,user_id,tenant_id,role,guardian_id,relationship,guardian_consent_recorded_at,status)
-       VALUES ($1,$2,$3,'student',$4,$5,NOW(),'pending_verification')`,
-      [applicationId, learner.rows[0].id, req.user.tenant_id, req.user.id, relationship],
+      `INSERT INTO family_account_applications(
+         id,user_id,tenant_id,role,guardian_id,relationship,guardian_consent_recorded_at,profile,status
+       )
+       VALUES ($1,$2,$3,'student',$4,$5,NOW(),$6::jsonb,'pending_verification')`,
+      [
+        applicationId,
+        learner.rows[0].id,
+        req.user.tenant_id,
+        req.user.id,
+        relationship,
+        JSON.stringify(storedProfile),
+      ],
     );
+    for (const [index, certificateFile] of certificateFiles.entries()) {
+      const certificateUpload = await client.query(
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
+         VALUES ($1,$2,$3,$4,$5,$6,'clean') RETURNING id`,
+        [
+          req.user.id,
+          req.user.tenant_id,
+          safeUploadedOriginalName(certificateFile),
+          certificateFile.filename,
+          certificateFile.mimetype,
+          certificateFile.size,
+        ],
+      );
+      const fileTitle = index === 0 && certificateTitle
+        ? certificateTitle
+        : path.basename(safeUploadedOriginalName(certificateFile), path.extname(certificateFile.originalname)).slice(0, 120)
+          || `Certificate ${index + 1}`;
+      await client.query(
+        `INSERT INTO student_profile_certificates(
+           tenant_id,student_id,uploaded_by,upload_id,title,issuing_organization,issue_date
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        [
+          req.user.tenant_id,
+          learner.rows[0].id,
+          req.user.id,
+          certificateUpload.rows[0].id,
+          fileTitle,
+          certificateIssuer,
+          issueDate || null,
+        ],
+      );
+    }
     await client.query(
       `INSERT INTO family_account_verification_codes(application_id,channel,code_hash,expires_at)
        VALUES ($1,'email',$2,NOW()+INTERVAL '10 minutes')`,
@@ -9585,13 +10819,31 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
        RETURNING id,relationship,consent_recorded_at,created_at`,
       [req.user.tenant_id, req.user.id, learner.rows[0].id, relationship],
     );
+    if (profile.leaderboardOptIn) {
+      await client.query(
+        `INSERT INTO student_reward_accounts(
+           user_id,tenant_id,leaderboard_opt_in,leaderboard_photo_opt_in,leaderboard_display_name,leaderboard_consent_at
+         ) VALUES ($1,$2,true,true,$3,NOW())`,
+        [learner.rows[0].id, req.user.tenant_id, profile.leaderboardDisplayName],
+      );
+    }
     const notification = await client.query(
       `INSERT INTO notifications(user_id,title,body)
        VALUES ($1,'Student account application started',$2) RETURNING *`,
       [req.user.id, `${name}'s student login is awaiting email verification, profile completion, and administrator approval.`],
     );
     await client.query("COMMIT");
+    committed = true;
     await audit(req, "family.learner.application.create", "family_account_application", applicationId, { relationship });
+    if (profile.leaderboardOptIn) {
+      await audit(req, "student_reward.leaderboard_consent", "student_reward_account", String(learner.rows[0].id), {
+        optIn: true,
+        displayName: profile.leaderboardDisplayName,
+        audience: "all_signed_in_users",
+        includesProfilePhoto: true,
+        consentVersion: 1,
+      });
+    }
     broadcast({ type: "notification", userId: req.user.id, notification: notification.rows[0] });
     broadcast({ type: "family-link-updated", userId: req.user.id });
     broadcast({ type: "family-account-application-created", tenantId: req.user.tenant_id });
@@ -9618,6 +10870,7 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
     });
   } catch (error) {
     await client.query("ROLLBACK");
+    if (!committed) discardUploads();
     if (error.code === "23505") {
       return res.status(409).json({ error: "An account with this email already exists." });
     }
@@ -9625,6 +10878,121 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), async (req
   } finally {
     client.release();
   }
+});
+
+app.get("/api/student/profile", authenticate, requireRole("student"), async (req, res) => {
+  const [application, certificates] = await Promise.all([
+    pool.query(
+      `SELECT profile,EXISTS (
+         SELECT 1 FROM uploads photo
+         WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status='clean'
+       ) AS has_profile_photo
+       FROM family_account_applications a
+       JOIN users u ON u.id=a.user_id
+       WHERE a.user_id=$1 AND a.tenant_id=$2 AND a.role='student'`,
+      [req.user.id, req.user.tenant_id],
+    ),
+    pool.query(
+      `SELECT c.id,c.title,c.issuing_organization,c.issue_date,c.created_at
+       FROM student_profile_certificates c
+       WHERE c.student_id=$1 AND c.tenant_id=$2
+       ORDER BY c.created_at DESC`,
+      [req.user.id, req.user.tenant_id],
+    ),
+  ]);
+  const profile = application.rows[0]?.profile || {};
+  res.json({
+    profile: {
+      ...profile,
+      age: calculateAge(profile.dateOfBirth),
+      hasProfilePhoto: Boolean(application.rows[0]?.has_profile_photo),
+    },
+    certificates: certificates.rows.map((certificate) => ({
+      ...certificate,
+      downloadUrl: `/api/student-profile-certificates/${certificate.id}`,
+    })),
+  });
+});
+
+app.get("/api/student/profile/photo", authenticate, requireRole("student"), async (req, res, next) => {
+  const result = await pool.query(
+    `SELECT up.stored_name,up.mime_type
+     FROM users u JOIN uploads up ON up.id=u.profile_photo_upload_id
+     WHERE u.id=$1 AND u.tenant_id=$2 AND up.scan_status='clean'`,
+    [req.user.id, req.user.tenant_id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Learner photo not found." });
+  res.set({ "Cache-Control": "private, no-store", "Content-Type": result.rows[0].mime_type, "X-Content-Type-Options": "nosniff" });
+  res.sendFile(path.join(uploadDirectory, result.rows[0].stored_name), (error) => {
+    if (error && !res.headersSent) next(error);
+  });
+});
+
+app.get("/api/family/learners/:learnerId/profile-photo", authenticate, requireRole("parent"), async (req, res, next) => {
+  const learnerId = Number(req.params.learnerId);
+  const result = await pool.query(
+    `SELECT up.stored_name,up.mime_type
+     FROM family_links f
+     JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id
+     JOIN uploads up ON up.id=u.profile_photo_upload_id
+     WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.learner_id=$3
+       AND f.revoked_at IS NULL AND up.scan_status='clean'`,
+    [req.user.tenant_id, req.user.id, learnerId],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Linked learner photo not found." });
+  res.set({ "Cache-Control": "private, no-store", "Content-Type": result.rows[0].mime_type, "X-Content-Type-Options": "nosniff" });
+  res.sendFile(path.join(uploadDirectory, result.rows[0].stored_name), (error) => {
+    if (error && !res.headersSent) next(error);
+  });
+});
+
+app.get("/api/student-profile-certificates/:certificateId", authenticate, async (req, res, next) => {
+  const certificateId = Number(req.params.certificateId);
+  if (!Number.isSafeInteger(certificateId) || certificateId < 1) return res.status(404).json({ error: "Certificate not found." });
+  const result = await pool.query(
+    `SELECT up.stored_name,up.original_name,up.mime_type
+     FROM student_profile_certificates c
+     JOIN uploads up ON up.id=c.upload_id AND up.scan_status='clean'
+     WHERE c.id=$1 AND (
+       c.student_id=$2
+       OR EXISTS (
+         SELECT 1 FROM family_links f
+         WHERE f.tenant_id=c.tenant_id AND f.learner_id=c.student_id
+           AND f.guardian_id=$2 AND f.revoked_at IS NULL
+       )
+       OR ($3='system' OR ($3='admin' AND c.tenant_id=$4))
+     )`,
+    [certificateId, req.user.id, req.user.primary_role, req.user.tenant_id],
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Certificate not found." });
+  res.set({ "Cache-Control": "private, no-store", "Content-Type": result.rows[0].mime_type, "X-Content-Type-Options": "nosniff" });
+  res.download(path.join(uploadDirectory, result.rows[0].stored_name), path.basename(result.rows[0].original_name), (error) => {
+    if (error && !res.headersSent) next(error);
+  });
+});
+
+app.get("/api/student-leaderboard/:learnerId/avatar", authenticate, async (req, res, next) => {
+  const learnerId = Number(req.params.learnerId);
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1) return res.status(404).end();
+  const result = await pool.query(
+    `SELECT up.stored_name,up.mime_type
+     FROM student_reward_accounts a
+     JOIN users u ON u.id=a.user_id AND u.tenant_id=a.tenant_id
+     JOIN uploads up ON up.id=u.profile_photo_upload_id AND up.scan_status='clean'
+     WHERE u.id=$1 AND u.role='student' AND u.account_approval_status='approved'
+       AND a.leaderboard_opt_in=true AND a.leaderboard_photo_opt_in=true
+       AND a.leaderboard_consent_at IS NOT NULL`,
+    [learnerId],
+  );
+  if (!result.rowCount) return res.status(404).end();
+  res.set({
+    "Cache-Control": "private, no-store",
+    "Content-Type": result.rows[0].mime_type,
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.sendFile(path.join(uploadDirectory, result.rows[0].stored_name), (error) => {
+    if (error && !res.headersSent) next(error);
+  });
 });
 
 app.post("/api/auth/family-applications/:applicationId/profile", authenticate, async (req, res) => {
@@ -9635,13 +11003,12 @@ app.post("/api/auth/family-applications/:applicationId/profile", authenticate, a
   const timezone = String(req.body.timezone || "").trim();
   const preferredLanguage = String(req.body.preferredLanguage || "").trim();
   const gradeLevel = String(req.body.gradeLevel || "").trim();
-  const schoolName = String(req.body.schoolName || "").trim();
   const profileConfirmed = req.body.profileConfirmed === true;
   const phoneConsent = req.body.phoneConsent === true;
   if (!isUuid(applicationId) || !isValidPhoneNumber(phone) || !displayName || displayName.length > 100
       || !city || city.length > 120 || !timezone || timezone.length > 80
       || !["English", "Urdu"].includes(preferredLanguage)
-      || (req.user.primary_role === "student" && (!gradeLevel || gradeLevel.length > 40 || schoolName.length > 160))
+      || (req.user.primary_role === "student" && (!gradeLevel || gradeLevel.length > 40))
       || !["parent", "student"].includes(req.user.primary_role)
       || !profileConfirmed || !phoneConsent) {
     return res.status(400).json({ error: "Complete the required profile and contact details, and confirm the information and phone contact are authorized." });
@@ -9652,7 +11019,7 @@ app.post("/api/auth/family-applications/:applicationId/profile", authenticate, a
   try {
     await client.query("BEGIN");
     const found = await client.query(
-      `SELECT a.id,a.user_id,a.tenant_id,a.role,a.status,a.guardian_id,u.email
+      `SELECT a.id,a.user_id,a.tenant_id,a.role,a.status,a.guardian_id,a.profile,u.email
        FROM family_account_applications a JOIN users u ON u.id=a.user_id
        WHERE a.id=$1 AND a.user_id=$2 FOR UPDATE OF a`,
       [applicationId, req.user.id],
@@ -9671,11 +11038,12 @@ app.post("/api/auth/family-applications/:applicationId/profile", authenticate, a
       return res.status(409).json({ error: "A parent or guardian must create and consent to this student account." });
     }
     const profile = {
+      ...(application.profile || {}),
       displayName,
       city,
       timezone,
       preferredLanguage,
-      ...(application.role === "student" ? { gradeLevel, schoolName } : {}),
+      ...(application.role === "student" ? { gradeLevel } : {}),
       profileConfirmedAt: new Date().toISOString(),
       phoneConsent: true,
     };
@@ -9884,15 +11252,61 @@ app.post("/api/auth/family-applications/:applicationId/verify-phone", authentica
 });
 
 app.delete("/api/family/learners/:learnerId", authenticate, requireRole("parent"), async (req, res) => {
-  const result = await pool.query(
-    `UPDATE family_links SET revoked_at=NOW()
-     WHERE tenant_id=$1 AND guardian_id=$2 AND learner_id=$3 AND revoked_at IS NULL
-     RETURNING id`,
-    [req.user.tenant_id, req.user.id, Number(req.params.learnerId)],
-  );
-  if (!result.rowCount) return res.status(404).json({ error: "Linked learner not found." });
+  const learnerId = Number(req.params.learnerId);
+  if (!Number.isSafeInteger(learnerId) || learnerId < 1) {
+    return res.status(400).json({ error: "A valid linked learner is required." });
+  }
+  const client = await pool.connect();
+  let cancelledRedemptions = [];
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(
+      `UPDATE family_links SET revoked_at=NOW()
+       WHERE tenant_id=$1 AND guardian_id=$2 AND learner_id=$3 AND revoked_at IS NULL
+       RETURNING id`,
+      [req.user.tenant_id, req.user.id, learnerId],
+    );
+    if (!result.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Linked learner not found." });
+    }
+    const remainingGuardians = await client.query(
+      `SELECT 1 FROM family_links
+       WHERE tenant_id=$1 AND learner_id=$2 AND revoked_at IS NULL
+       LIMIT 1`,
+      [req.user.tenant_id, learnerId],
+    );
+    if (!remainingGuardians.rowCount) {
+      cancelledRedemptions = (await client.query(
+        `UPDATE student_reward_redemptions
+         SET status='rejected',reviewed_by=$3,reviewed_at=NOW(),
+             review_note='Cancelled because the learner no longer has a linked guardian.',
+             updated_at=NOW()
+         WHERE tenant_id=$1 AND learner_id=$2 AND status='pending_parent'
+         RETURNING id`,
+        [req.user.tenant_id, learnerId, req.user.id],
+      )).rows;
+      if (cancelledRedemptions.length) {
+        await client.query(
+          `INSERT INTO notifications(user_id,title,body)
+           VALUES ($1,'Reward request cancelled','Pending reward requests were cancelled because no guardian remains linked. Reserved coins are available again.')`,
+          [learnerId],
+        );
+      }
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
   await audit(req, "family.learner.unlink", "user", req.params.learnerId);
   broadcast({ type: "family-link-updated", userId: req.user.id });
+  if (cancelledRedemptions.length) {
+    broadcast({ type: "student-rewards-updated", userId: learnerId });
+    broadcast({ type: "student-reward-redemption-updated", userId: req.user.id });
+  }
   res.json({ unlinked: true });
 });
 
@@ -10648,9 +12062,22 @@ app.get("/homeschool", (req, res) => {
   return res.redirect(302, target.origin);
 });
 
-app.get(["/", "/index.html"], (req, res) => res.sendFile(path.join(__dirname, "index.html")));
-app.get("/app.js", (req, res) => res.sendFile(path.join(__dirname, "app.js")));
-app.get("/styles.css", (req, res) => res.sendFile(path.join(__dirname, "styles.css")));
+app.get(["/", "/index.html"], (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.sendFile(path.join(__dirname, "index.html"));
+});
+app.get("/app.js", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.sendFile(path.join(__dirname, "app.js"));
+});
+app.get("/styles.css", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.sendFile(path.join(__dirname, "styles.css"));
+});
+app.get("/design-system.css", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.sendFile(path.join(__dirname, "design-system.css"));
+});
 app.use("/assets", express.static(path.join(__dirname, "assets"), { dotfiles: "deny", fallthrough: false }));
 app.use((error, req, res, next) => {
   console.error("Request failed:", error.message);
