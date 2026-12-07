@@ -10,6 +10,9 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const { Pool } = require("pg");
 const { WebSocketServer, WebSocket } = require("ws");
+const { createPool: createHomeSchoolPool } = require("./homeschool-service/database");
+const { GoogleCalendarSync } = require("./homeschool-service/google-calendar");
+const { createHomeSchoolSuperAdminRouter } = require("./homeschool-service/super-admin-router");
 const multer = require("multer");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
@@ -186,6 +189,15 @@ const pool = new Pool(process.env.DATABASE_URL
     user: process.env.PGUSER || "postgres",
     password: process.env.PGPASSWORD || "",
   });
+const homeSchoolPool = String(process.env.HOMESCHOOL_DATABASE_URL || "").trim()
+  ? createHomeSchoolPool()
+  : null;
+const homeSchoolGoogleCalendar = homeSchoolPool
+  ? new GoogleCalendarSync(homeSchoolPool, (event) => broadcast({
+    ...event,
+    systemAdminsOnly: true,
+  }))
+  : null;
 
 fs.mkdirSync(uploadDirectory, { recursive: true });
 fs.mkdirSync(liveRecordingDirectory, { recursive: true });
@@ -12041,25 +12053,28 @@ app.get("/api/health", async (req, res) => {
   res.json({ status: "ok", database: "connected" });
 });
 
-app.get("/homeschool", (req, res) => {
-  const configuredOrigin = String(
-    process.env.HOMESCHOOL_PUBLIC_ORIGIN || (isProduction ? "" : "http://localhost:3010"),
-  ).trim();
-  if (!configuredOrigin) {
-    return res.status(503).type("text/plain").send("The Home School service URL is not configured.");
+const homeSchoolSuperAdminRouter = homeSchoolPool
+  ? createHomeSchoolSuperAdminRouter({
+    pool: homeSchoolPool,
+    googleCalendar: homeSchoolGoogleCalendar,
+    broadcast,
+    requireSuperAdmin: (req, res, next) => {
+      if (req.user.role !== "system" || req.user.is_demo) {
+        return res.status(403).json({ error: "Only a verified Super Admin can manage Home School operations." });
+      }
+      return next();
+    },
+  })
+  : null;
+
+app.use("/api/homeschool-admin", authenticate, (req, res, next) => {
+  if (req.user.role !== "system" || req.user.is_demo) {
+    return res.status(403).json({ error: "Only a verified Super Admin can manage Home School operations." });
   }
-  let target;
-  try {
-    target = new URL(configuredOrigin);
-  } catch {
-    return res.status(503).type("text/plain").send("The Home School service URL is invalid.");
+  if (!homeSchoolSuperAdminRouter) {
+    return res.status(503).json({ error: "Set HOMESCHOOL_DATABASE_URL to enable Home School operations." });
   }
-  const allowedProtocols = isProduction ? ["https:"] : ["http:", "https:"];
-  if (!allowedProtocols.includes(target.protocol) || target.username || target.password
-      || target.pathname !== "/" || target.search || target.hash) {
-    return res.status(503).type("text/plain").send("The Home School service URL must be a plain HTTP(S) origin.");
-  }
-  return res.redirect(302, target.origin);
+  return homeSchoolSuperAdminRouter(req, res, next);
 });
 
 app.get(["/", "/index.html"], (req, res) => {
@@ -12447,6 +12462,16 @@ staleLiveAttendanceTimer.unref();
 
 async function start() {
   await ensureDatabaseAndSchema({ createDatabase: !isProduction });
+  if (homeSchoolPool) {
+    const homeSchoolSchema = await homeSchoolPool.query(
+      "SELECT to_regclass('homeschool_learners') AS table_name",
+    );
+    if (homeSchoolSchema.rows[0].table_name) {
+      homeSchoolGoogleCalendar.startPolling();
+    } else {
+      console.warn("Home School database is not initialized. Run npm run homeschool:init-db to enable Super Admin operations.");
+    }
+  }
   const host = process.env.HOST || (isProduction ? "0.0.0.0" : "127.0.0.1");
   server.listen(port, host, () => {
     const protocol = tlsConfigured ? "https" : "http";
@@ -12458,7 +12483,7 @@ if (process.argv.includes("--init-db")) {
   ensureDatabaseAndSchema({ createDatabase: !isProduction })
     .then(() => {
       console.log("EduPilot PostgreSQL database initialized.");
-      return pool.end();
+      return Promise.all([pool.end(), homeSchoolPool?.end()]);
     })
     .catch((error) => {
       console.error(error.message);

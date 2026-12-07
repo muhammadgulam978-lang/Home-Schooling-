@@ -9057,3 +9057,130 @@ body.demo-reduced-motion *::after {
 .schoolwork-report-card .demo-disclaimer {
   margin-bottom: 0;
 }
+
+.home-school-admin-tabs,
+.home-school-month,
+.home-school-event-heading,
+.home-school-learner-row,
+.home-school-audit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.home-school-admin-tabs {
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.home-school-month {
+  justify-content: flex-start;
+  margin: 20px 0 12px;
+}
+
+.home-school-month h2 {
+  margin: 0;
+  min-width: 180px;
+  text-align: center;
+}
+
+.home-school-event-list,
+.home-school-learner-list,
+.home-school-audit-list,
+.home-school-attendance-list {
+  display: grid;
+  gap: 12px;
+}
+
+.home-school-event {
+  display: grid;
+  gap: 14px;
+  padding: 18px;
+}
+
+.home-school-event-heading {
+  align-items: flex-start;
+}
+
+.home-school-event-heading h3,
+.home-school-event-heading p {
+  margin: 6px 0;
+}
+
+.home-school-event-heading .status-chip {
+  flex: 0 0 auto;
+}
+
+.home-school-learner-checks {
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.home-school-learner-checks legend {
+  padding: 0 6px;
+}
+
+.home-school-attendance {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.home-school-attendance summary,
+.home-school-audit-row summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.home-school-attendance-list {
+  margin-top: 12px;
+}
+
+.home-school-attendance-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(130px, 0.8fr) minmax(160px, 1.2fr) auto;
+  align-items: end;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  padding: 12px 0;
+}
+
+.home-school-attendance-row > div,
+.home-school-learner-row > div,
+.home-school-audit-row > div {
+  display: grid;
+  gap: 4px;
+}
+
+.home-school-learner-row,
+.home-school-audit-row {
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border);
+  padding: 12px 0;
+}
+
+.home-school-audit-row pre {
+  max-width: 100%;
+  overflow: auto;
+}
+
+.home-school-audit-row time {
+  color: var(--muted);
+}
+
+@media (max-width: 760px) {
+  .home-school-attendance-row {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .home-school-attendance-row > div {
+    grid-column: 1 / -1;
+  }
+
+  .home-school-attendance-row > button {
+    grid-column: 1 / -1;
+  }
+}

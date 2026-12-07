@@ -41,7 +41,6 @@ services:
       PGUSER: ${POSTGRES_USER:-edupilot}
       PGPASSWORD: ${POSTGRES_PASSWORD:-local-only-change-me}
       HOMESCHOOL_DATABASE_URL: postgres://${POSTGRES_USER:-edupilot}:${POSTGRES_PASSWORD:-local-only-change-me}@postgres:5432/homeschool_service
-      HOMESCHOOL_PUBLIC_ORIGIN: http://localhost:${HOMESCHOOL_PORT:-3010}
       CLAMAV_HOST: clamav
       CLAMAV_PORT: 3310
       BACKUP_DIRECTORY: /app/private-backups
@@ -63,26 +62,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
-    restart: unless-stopped
-
-  homeschool:
-    build: .
-    command: ["npm", "run", "homeschool:start"]
-    env_file:
-      - .env
-    environment:
-      NODE_ENV: development
-      HOMESCHOOL_HOST: 0.0.0.0
-      HOMESCHOOL_PORT: 3010
-      HOMESCHOOL_DATABASE_URL: postgres://${POSTGRES_USER:-edupilot}:${POSTGRES_PASSWORD:-local-only-change-me}@postgres:5432/homeschool_service
-      HOMESCHOOL_PUBLIC_ORIGIN: http://localhost:${HOMESCHOOL_PORT:-3010}
-    volumes:
-      - edupilot_keys:/home/node/.edupilot
-    ports:
-      - "${HOMESCHOOL_PORT:-3010}:3010"
-    depends_on:
-      postgres:
-        condition: service_healthy
     restart: unless-stopped
 
 volumes:

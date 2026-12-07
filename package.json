@@ -8,14 +8,12 @@
     "start": "node server.js",
     "db:init": "node server.js --init-db",
     "admin:create": "node admin-bootstrap.js",
-    "homeschool:init-db": "node homeschool-service/server.js --init-db",
-    "homeschool:start": "node homeschool-service/server.js",
-    "homeschool:admin:create": "node homeschool-service/manage-admin.js",
+    "homeschool:init-db": "node homeschool-service/init-db.js",
     "db:backup": "node database-backup.js backup",
     "db:backup:list": "node database-backup.js list",
     "db:backup:verify": "node database-backup.js verify",
     "db:backup:restore": "node database-backup.js restore",
-    "test": "node --check app.js && node --check server.js && node --check student-rewards-validation.js && node --check student-profile-validation.js && node --check academy-validation.js && node --check home-family-validation.js && node --check curriculum-catalog-validation.js && node --check curriculum-file-import.js && node --check stbb-curriculum-sync.js && node --check admin-application-validation.js && node --check super-admin-bootstrap-validation.js && node --check clamav.js && node --check sms.js && node --check database-backup.js && node --check admin-bootstrap.js && node --check homeschool-service/server.js && node --check homeschool-service/database.js && node --check homeschool-service/google-calendar.js && node --check homeschool-service/manage-admin.js && node --check homeschool-service/public/app.js && node --test tests/academy-validation.test.js tests/admin-application-validation.test.js tests/admin-bootstrap.test.js tests/super-admin-bootstrap-validation.test.js tests/clamav.test.js tests/curriculum-catalog-validation.test.js tests/curriculum-file-import.test.js tests/stbb-curriculum-sync.test.js tests/home-family-validation.test.js tests/student-profile-validation.test.js tests/student-rewards-validation.test.js tests/jazzcash.test.js tests/planner-validation.test.js tests/sms.test.js"
+    "test": "node --check app.js && node --check server.js && node --check student-rewards-validation.js && node --check student-profile-validation.js && node --check academy-validation.js && node --check home-family-validation.js && node --check curriculum-catalog-validation.js && node --check curriculum-file-import.js && node --check stbb-curriculum-sync.js && node --check admin-application-validation.js && node --check super-admin-bootstrap-validation.js && node --check clamav.js && node --check sms.js && node --check database-backup.js && node --check admin-bootstrap.js && node --check homeschool-service/init-db.js && node --check homeschool-service/database.js && node --check homeschool-service/google-calendar.js && node --check homeschool-service/super-admin-router.js && node --test tests/academy-validation.test.js tests/admin-application-validation.test.js tests/admin-bootstrap.test.js tests/super-admin-bootstrap-validation.test.js tests/clamav.test.js tests/curriculum-catalog-validation.test.js tests/curriculum-file-import.test.js tests/stbb-curriculum-sync.test.js tests/home-family-validation.test.js tests/student-profile-validation.test.js tests/student-rewards-validation.test.js tests/jazzcash.test.js tests/planner-validation.test.js tests/sms.test.js tests/homeschool-super-admin-router.test.js"
   },
   "keywords": [],
   "author": "",

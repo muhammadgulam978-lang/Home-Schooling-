@@ -21,5 +21,5 @@ RUN mkdir -p /app/uploads /app/private-recordings /app/private-backups /home/nod
     && chown -R node:node /app/uploads /app/private-recordings /app/private-backups /home/node/.edupilot
 
 USER node
-EXPOSE 3000 3010
+EXPOSE 3000
 CMD ["npm", "start"]

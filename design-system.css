@@ -1,7 +1,7 @@
 /*
  * EduPilot enhanced homeschooling design system.
- * Proposed visual specifications; this file is intentionally not wired into
- * the current pages yet. Integrate tokens and components in a later pass.
+ * Shared visual tokens and components. Identity, student-learning, live, and
+ * family screens use the palette below without changing workflows.
  */
 
 :root {
@@ -271,6 +271,1066 @@
 .ds-subject-tag {
   padding: 3px 8px;
   font-size: var(--ds-font-size-label);
+}
+
+/* Identity routes adopt the shared design tokens without changing their flows. */
+.auth-layout {
+  background: var(--ds-background);
+  color: var(--ds-text-primary);
+}
+
+.auth-brand-panel {
+  background: var(--ds-hero-gradient);
+}
+
+.auth-brand-panel .quote-mark {
+  background: rgb(54 198 188 / 16%);
+  color: var(--ds-brand-teal);
+}
+
+.auth-form-panel {
+  background: var(--ds-surface-soft);
+}
+
+.auth-form-wrap {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-panel);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-lg);
+}
+
+.auth-form-wrap > .eyebrow,
+.auth-form-wrap > .back-link,
+.auth-switch a,
+.password-label a {
+  color: var(--ds-brand-blue);
+}
+
+.auth-form-wrap h1,
+.portal-choice-card strong,
+.auth-form > label,
+.form-row > label {
+  color: var(--ds-text-primary);
+}
+
+.portal-choice-card,
+.portal-choice-admin {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-card);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-sm);
+  color: var(--ds-text-secondary);
+}
+
+.portal-choice-card:nth-child(n),
+.portal-choice-admin {
+  background: var(--ds-surface-soft);
+}
+
+.portal-choice-card > .icon:first-child {
+  color: var(--ds-brand-blue);
+}
+
+.portal-choice-card:hover,
+.portal-choice-card:focus-visible {
+  border-color: var(--ds-brand-teal);
+  background: #e8f8f6;
+}
+
+.auth-form input:not([type="checkbox"]),
+.auth-form select,
+.auth-form textarea {
+  min-height: var(--ds-input-height);
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface);
+  color: var(--ds-text-primary);
+}
+
+.auth-form input::placeholder,
+.auth-form textarea::placeholder {
+  color: var(--ds-text-muted);
+}
+
+.auth-form input:focus-visible,
+.auth-form select:focus-visible,
+.auth-form textarea:focus-visible {
+  border-color: var(--ds-brand-blue);
+  outline: 3px solid rgb(36 99 235 / 12%);
+}
+
+.auth-layout .button-primary {
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-brand-blue);
+  box-shadow: var(--ds-shadow-button);
+}
+
+.auth-layout .button-primary:hover {
+  background: var(--ds-brand-blue-hover);
+}
+
+.identity-design-shell .page-content {
+  background: var(--ds-background);
+}
+
+.identity-design-shell .sidebar {
+  border-right-color: var(--ds-brand-navy-surface);
+  background: var(--ds-brand-navy);
+}
+
+.identity-design-shell .nav-link:hover {
+  border-color: rgb(54 198 188 / 38%);
+  background: rgb(54 198 188 / 14%);
+}
+
+.identity-design-shell .nav-link.active,
+.identity-design-shell .nav-section .nav-link.active {
+  background: linear-gradient(105deg, var(--ds-brand-blue), var(--ds-brand-teal));
+}
+
+.identity-design-shell .main-area {
+  background: var(--ds-background);
+}
+
+.identity-design-shell .topbar {
+  border-bottom-color: var(--ds-border);
+  background: var(--ds-surface);
+}
+
+.identity-design-shell .panel {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-card);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-card);
+}
+
+.identity-design-shell .page-heading h1,
+.identity-design-shell .panel h2,
+.identity-design-shell .panel h3 {
+  color: var(--ds-text-primary);
+}
+
+.identity-design-shell .mock-field > span,
+.identity-design-shell .mock-field legend,
+.identity-design-shell .mock-check {
+  color: var(--ds-text-primary);
+}
+
+.identity-design-shell .mock-field input:not([type="checkbox"]),
+.identity-design-shell .mock-field select,
+.identity-design-shell .mock-field textarea {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface);
+  color: var(--ds-text-primary);
+}
+
+.identity-design-shell .mock-field input:focus-visible,
+.identity-design-shell .mock-field select:focus-visible,
+.identity-design-shell .mock-field textarea:focus-visible {
+  border-color: var(--ds-brand-blue);
+  outline: 3px solid rgb(36 99 235 / 12%);
+}
+
+/* Student Learning A06-A18 share the same design system and existing flows. */
+.student-design-shell .page-content,
+.student-design-shell .main-area {
+  background: var(--ds-background);
+}
+
+.student-design-shell .page-content {
+  width: min(100%, var(--ds-container-width));
+}
+
+.student-design-shell .sidebar {
+  border-right-color: var(--ds-brand-navy-surface);
+  background: var(--ds-brand-navy);
+}
+
+.student-design-shell .nav-link:hover {
+  border-color: rgb(54 198 188 / 38%);
+  background: rgb(54 198 188 / 14%);
+}
+
+.student-design-shell .nav-link.active,
+.student-design-shell .nav-section .nav-link.active {
+  background: linear-gradient(105deg, var(--ds-brand-blue), var(--ds-brand-teal));
+}
+
+.student-design-shell .topbar {
+  border-bottom-color: var(--ds-border);
+  background: var(--ds-surface);
+}
+
+.student-design-shell .page-heading h1,
+.student-design-shell .panel h2,
+.student-design-shell .panel h3,
+.student-design-shell .course-card h3,
+.student-design-shell .stat-value {
+  color: var(--ds-text-primary);
+}
+
+.student-design-shell .panel,
+.student-design-shell .stat-card,
+.student-design-shell .course-card {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-card);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-card);
+}
+
+.student-design-shell .stat-grid > .stat-card:nth-child(n),
+.student-design-shell .dashboard-grid > .panel:nth-child(n),
+.student-design-shell .lower-grid > .panel:nth-child(n),
+.student-design-shell .lesson-rail > .panel:nth-child(n),
+.student-design-shell .tutor-rail > .panel:nth-child(n),
+.student-design-shell .learning-course-grid > .learning-course-card {
+  background: var(--ds-surface);
+}
+
+.student-design-shell .welcome-banner {
+  border-radius: var(--ds-radius-panel);
+  background: var(--ds-hero-gradient);
+}
+
+.student-design-shell .sample-banner {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface-soft);
+  color: var(--ds-text-secondary);
+  font-size: var(--ds-font-size-small);
+}
+
+.student-design-shell .sample-banner .icon,
+.student-design-shell .text-link,
+.student-design-shell .course-card-link,
+.student-design-shell .lesson-progress-panel > a {
+  color: var(--ds-brand-blue);
+}
+
+.student-design-shell .button-primary {
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-brand-blue);
+  box-shadow: var(--ds-shadow-button);
+}
+
+.student-design-shell .button-primary:hover {
+  background: var(--ds-brand-blue-hover);
+}
+
+.student-design-shell .button-white {
+  border-radius: var(--ds-radius-button);
+  color: var(--ds-brand-navy);
+}
+
+.student-design-shell .secondary-button {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface);
+  color: var(--ds-text-primary);
+}
+
+.student-design-shell .secondary-button:hover {
+  border-color: var(--ds-brand-teal);
+  background: var(--ds-surface-soft);
+}
+
+.student-design-shell .button:focus-visible,
+.student-design-shell .secondary-button:focus-visible,
+.student-design-shell .text-link:focus-visible,
+.student-design-shell .course-card:focus-visible,
+.student-design-shell input:focus-visible,
+.student-design-shell select:focus-visible,
+.student-design-shell textarea:focus-visible {
+  outline: 3px solid rgb(36 99 235 / 20%);
+  outline-offset: 2px;
+}
+
+.student-design-shell .tag-blue,
+.student-design-shell .step-list > div > i {
+  background: #eaf1ff;
+  color: var(--ds-brand-blue);
+}
+
+.student-design-shell .tag-muted {
+  background: var(--ds-surface-soft);
+  color: var(--ds-text-secondary);
+}
+
+.student-design-shell .status-complete {
+  background: #e7f6f1;
+  color: var(--ds-success);
+}
+
+.student-design-shell .status-progress {
+  background: #eaf1ff;
+  color: var(--ds-brand-blue);
+}
+
+.student-design-shell .status-locked {
+  background: #f0f3f8;
+  color: var(--ds-text-secondary);
+}
+
+.student-design-shell .course-card {
+  padding: 22px;
+  transition: box-shadow var(--ds-transition), transform var(--ds-transition), border-color var(--ds-transition);
+}
+
+.student-design-shell .course-card:hover {
+  transform: translateY(-2px);
+  border-color: #b7cbea;
+  box-shadow: var(--ds-shadow-lg);
+}
+
+.student-design-shell .course-card h3 {
+  font-size: var(--ds-font-size-card-heading);
+}
+
+.student-design-shell .course-card > p,
+.student-design-shell .learning-course-card > p,
+.student-design-shell .lesson-service-content,
+.student-design-shell .lesson-service-content p,
+.student-design-shell .result-banner p {
+  color: var(--ds-text-secondary);
+  font-size: var(--ds-font-size-body);
+  line-height: var(--ds-line-height-body);
+}
+
+.student-design-shell .course-card-chapter strong,
+.student-design-shell .course-card-progress > div:first-child,
+.student-design-shell .course-card-link,
+.student-design-shell .spec-record-copy small,
+.student-design-shell .result-details > p,
+.student-design-shell .result-details small {
+  font-size: var(--ds-font-size-small);
+}
+
+.student-design-shell .course-card-chapter {
+  border-top-color: var(--ds-border);
+}
+
+.student-design-shell .course-card-progress .progress-track,
+.student-design-shell .question-progress {
+  background: var(--ds-surface-soft);
+}
+
+.student-design-shell .course-card-progress .progress-track i,
+.student-design-shell .question-progress i,
+.student-design-shell .mini-progress i {
+  background: var(--ds-brand-blue);
+}
+
+.student-design-shell .stat-card,
+.student-design-shell .panel {
+  padding: var(--ds-card-padding);
+}
+
+.student-design-shell .stat-label,
+.student-design-shell .stat-foot,
+.student-design-shell .panel > p,
+.student-design-shell .support-panel > p,
+.student-design-shell .lesson-help-panel > p,
+.student-design-shell .tutor-rail-card > p {
+  color: var(--ds-text-secondary);
+  font-size: var(--ds-font-size-small);
+  line-height: var(--ds-line-height-body);
+}
+
+.student-design-shell .stat-icon {
+  border-radius: var(--ds-radius-icon);
+}
+
+.student-design-shell .stat-blue,
+.student-design-shell .stat-teal,
+.student-design-shell .stat-gold,
+.student-design-shell .stat-purple {
+  background: var(--ds-brand-blue);
+  color: var(--ds-surface);
+}
+
+.student-design-shell .stat-teal {
+  background: var(--ds-brand-teal);
+}
+
+.student-design-shell .stat-gold {
+  background: var(--ds-brand-gold);
+}
+
+.student-design-shell .stat-purple {
+  background: #8054d6;
+}
+
+.student-design-shell .course-hero,
+.student-design-shell .result-banner {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-card);
+  background: var(--ds-surface);
+}
+
+.student-design-shell .diagnostic-icon,
+.student-design-shell .lesson-callout > span {
+  background: #eaf1ff;
+  color: var(--ds-brand-blue);
+}
+
+.student-design-shell .diagnostic-facts > div,
+.student-design-shell .worked-example,
+.student-design-shell .answer-options label,
+.student-design-shell .learning-question {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface-soft);
+}
+
+.student-design-shell .diagnostic-facts strong,
+.student-design-shell .step-list strong,
+.student-design-shell .lesson-body h3,
+.student-design-shell .worked-example strong {
+  color: var(--ds-text-primary);
+}
+
+.student-design-shell .diagnostic-note {
+  border-left-color: var(--ds-brand-gold);
+  background: #fff8e9;
+}
+
+.student-design-shell .question-panel h2,
+.student-design-shell .lesson-body h2,
+.student-design-shell .lesson-service-content h2,
+.student-design-shell .lesson-service-content h3 {
+  color: var(--ds-text-primary);
+}
+
+.student-design-shell .answer-options label:has(input:checked) {
+  border-color: var(--ds-brand-blue);
+  background: #edf3ff;
+}
+
+.student-design-shell input[type="radio"],
+.student-design-shell input[type="checkbox"] {
+  accent-color: var(--ds-brand-blue);
+}
+
+.student-design-shell .lesson-callout {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface-soft);
+}
+
+.student-design-shell .callout-teal {
+  border-color: #c9ebe5;
+  background: #effaf8;
+}
+
+.student-design-shell .callout-teal > span {
+  background: #d9f3ee;
+  color: var(--ds-success);
+}
+
+.student-design-shell .progress-ring {
+  border-color: #e5eefb;
+  border-top-color: var(--ds-brand-blue);
+  border-right-color: var(--ds-brand-blue);
+}
+
+.student-design-shell .result-icon {
+  background: #e7f6f1;
+  color: var(--ds-success);
+}
+
+.student-design-shell .review-mark,
+.student-design-shell .event-icon {
+  background: #e7f6f1;
+  color: var(--ds-success);
+}
+
+.student-design-shell .spec-record {
+  border-top-color: var(--ds-border);
+}
+
+.student-design-shell .spec-record-copy strong,
+.student-design-shell .result-details strong {
+  color: var(--ds-text-primary);
+}
+
+.student-design-shell .tutor-panel,
+.student-design-shell .tutor-rail-card {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-card);
+  background: var(--ds-surface);
+}
+
+.student-design-shell .chat-bubble {
+  border-color: var(--ds-border);
+  border-radius: 4px var(--ds-radius-card) var(--ds-radius-card) var(--ds-radius-card);
+  background: var(--ds-surface-soft);
+  color: var(--ds-text-primary);
+  font-size: var(--ds-font-size-small);
+}
+
+.student-design-shell .student-message .chat-bubble {
+  border-color: #cbdcf8;
+  background: #eaf1ff;
+}
+
+.student-design-shell .chat-composer {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+}
+
+.student-design-shell .chat-composer textarea {
+  color: var(--ds-text-primary);
+  font-size: var(--ds-font-size-small);
+}
+
+.student-design-shell .source-chip {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-sm);
+  background: var(--ds-surface-soft);
+}
+
+.student-design-shell .spec-stats > .spec-stat-card:nth-child(n) {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-sm);
+}
+
+.student-design-shell .spec-stat-card > strong {
+  color: var(--ds-text-primary);
+  font-size: 18px;
+}
+
+.student-design-shell .spec-stat-card > small {
+  color: var(--ds-text-secondary);
+  font-size: var(--ds-font-size-label);
+}
+
+.student-design-shell .spec-record {
+  border-top-color: var(--ds-border);
+}
+
+.student-design-shell .spec-record-mark {
+  border-radius: var(--ds-radius-icon);
+  background: var(--ds-surface-soft);
+  color: var(--ds-brand-blue);
+}
+
+.student-design-shell .spec-record-actions {
+  border-top-color: var(--ds-border);
+}
+
+.student-design-shell .spec-record-actions .secondary-button,
+.student-design-shell .question-actions .button,
+.student-design-shell .question-actions .secondary-button {
+  min-height: 42px;
+  font-size: var(--ds-font-size-button);
+}
+
+.student-design-shell .mastery-row {
+  border-top-color: var(--ds-border);
+}
+
+.student-design-shell .mastery-info strong,
+.student-design-shell .mastery-level {
+  color: var(--ds-text-primary);
+  font-size: var(--ds-font-size-small);
+}
+
+.student-design-shell .mastery-info small,
+.student-design-shell .evidence-label {
+  color: var(--ds-text-secondary);
+  font-size: var(--ds-font-size-label);
+}
+
+.student-design-shell .mastery-bar {
+  height: 8px;
+  background: var(--ds-surface-soft);
+}
+
+.student-design-shell .mastery-row:nth-of-type(n) .mastery-bar i {
+  background: var(--ds-brand-blue);
+}
+
+.student-design-shell .mastery-strong {
+  background: var(--ds-success);
+}
+
+.student-design-shell .mastery-growing {
+  background: var(--ds-brand-gold);
+}
+
+.student-design-shell .mastery-pending {
+  background: var(--ds-text-muted);
+}
+
+.student-design-shell .hint-box {
+  border: 1px solid #d8d0f4;
+  border-radius: var(--ds-radius-button);
+  background: #f4f1ff;
+  color: #5f4a9b;
+  font-size: var(--ds-font-size-small);
+}
+
+.student-design-shell .hint-box strong {
+  color: #493679;
+}
+
+.student-design-shell .inline-feedback {
+  color: var(--ds-brand-blue);
+  font-size: var(--ds-font-size-small);
+}
+
+.student-design-shell .practice-side h3 {
+  color: var(--ds-text-primary);
+  font-size: var(--ds-font-size-card-heading);
+}
+
+.student-design-shell .practice-side p {
+  color: var(--ds-text-secondary);
+  font-size: var(--ds-font-size-small);
+  line-height: var(--ds-line-height-body);
+}
+
+.student-design-shell .practice-equation {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface-soft);
+  color: var(--ds-text-primary);
+}
+
+.student-design-shell .practice-equation span {
+  color: var(--ds-text-secondary);
+  font-size: var(--ds-font-size-label);
+}
+
+.student-design-shell .practice-equation strong {
+  color: var(--ds-success);
+}
+
+@media (max-width: 767px) {
+  .student-design-shell .stat-grid,
+  .student-design-shell .course-grid,
+  .student-design-shell .diagnostic-facts,
+  .student-design-shell .spec-stats {
+    grid-template-columns: 1fr;
+  }
+
+  .student-design-shell .panel,
+  .student-design-shell .stat-card,
+  .student-design-shell .course-card {
+    padding: 20px;
+  }
+
+  .student-design-shell .sample-banner,
+  .student-design-shell .course-card > p,
+  .student-design-shell .learning-course-card > p,
+  .student-design-shell .lesson-service-content,
+  .student-design-shell .lesson-service-content p,
+  .student-design-shell .chat-bubble,
+  .student-design-shell .hint-box {
+    font-size: var(--ds-font-size-small);
+  }
+
+  .student-design-shell .mastery-row {
+    grid-template-columns: 8px minmax(0, 1fr) auto;
+  }
+
+  .student-design-shell .mastery-bar {
+    grid-column: 2;
+  }
+}
+
+/* Parent and Live Learning routes opt into the shared workspace treatment. */
+.portal-design-shell .page-content,
+.portal-design-shell .main-area {
+  background: var(--ds-background);
+}
+
+.portal-design-shell .page-content {
+  width: min(100%, var(--ds-container-width));
+}
+
+.portal-design-shell .sidebar {
+  border-right-color: var(--ds-brand-navy-surface);
+  background: var(--ds-brand-navy);
+}
+
+.portal-design-shell .nav-link:hover {
+  border-color: rgb(54 198 188 / 38%);
+  background: rgb(54 198 188 / 14%);
+}
+
+.portal-design-shell .nav-link.active,
+.portal-design-shell .nav-section .nav-link.active {
+  background: linear-gradient(105deg, var(--ds-brand-blue), var(--ds-brand-teal));
+}
+
+.portal-design-shell .topbar {
+  border-bottom-color: var(--ds-border);
+  background: var(--ds-surface);
+}
+
+.portal-design-shell .page-heading h1,
+.portal-design-shell .panel h2,
+.portal-design-shell .panel h3,
+.portal-design-shell .family-header h2,
+.portal-design-shell .spec-record-copy strong,
+.portal-design-shell .parent-monitor-card .section-heading h2 {
+  color: var(--ds-text-primary);
+}
+
+.portal-design-shell .panel,
+.portal-design-shell .stat-card,
+.portal-design-shell .spec-stat-card,
+.portal-design-shell .live-class-card,
+.portal-design-shell .live-recording-card,
+.portal-design-shell .public-feature-card,
+.portal-design-shell .parent-monitor-card {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-card);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-card);
+}
+
+.portal-design-shell .sample-banner {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface-soft);
+  color: var(--ds-text-secondary);
+  font-size: var(--ds-font-size-small);
+}
+
+.portal-design-shell .sample-banner .icon,
+.portal-design-shell .text-link {
+  color: var(--ds-brand-blue);
+}
+
+.portal-design-shell .button-primary {
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-brand-blue);
+  box-shadow: var(--ds-shadow-button);
+}
+
+.portal-design-shell .button-primary:hover {
+  background: var(--ds-brand-blue-hover);
+}
+
+.portal-design-shell .secondary-button {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface);
+  color: var(--ds-text-primary);
+}
+
+.portal-design-shell .secondary-button:hover {
+  border-color: var(--ds-brand-teal);
+  background: var(--ds-surface-soft);
+}
+
+.portal-design-shell .button:focus-visible,
+.portal-design-shell .secondary-button:focus-visible,
+.portal-design-shell .text-link:focus-visible,
+.portal-design-shell input:focus-visible,
+.portal-design-shell select:focus-visible,
+.portal-design-shell textarea:focus-visible {
+  outline: 3px solid rgb(36 99 235 / 20%);
+  outline-offset: 2px;
+}
+
+.portal-design-shell .tag-blue {
+  background: #eaf1ff;
+  color: var(--ds-brand-blue);
+}
+
+.portal-design-shell .tag-muted {
+  background: var(--ds-surface-soft);
+  color: var(--ds-text-secondary);
+}
+
+.portal-design-shell .status-complete {
+  background: #e7f6f1;
+  color: var(--ds-success);
+}
+
+.portal-design-shell .status-progress {
+  background: #eaf1ff;
+  color: var(--ds-brand-blue);
+}
+
+.portal-design-shell .status-locked {
+  background: #f0f3f8;
+  color: var(--ds-text-secondary);
+}
+
+.portal-design-shell .mock-field > span,
+.portal-design-shell .mock-field legend,
+.portal-design-shell .mock-check {
+  color: var(--ds-text-primary);
+}
+
+.portal-design-shell .mock-field input:not([type="checkbox"]):not([type="radio"]),
+.portal-design-shell .mock-field select,
+.portal-design-shell .mock-field textarea,
+.portal-design-shell .live-tool-panel textarea,
+.portal-design-shell .invoice-reference-form input {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface);
+  color: var(--ds-text-primary);
+}
+
+.portal-design-shell .mock-field input::placeholder,
+.portal-design-shell .mock-field textarea::placeholder {
+  color: var(--ds-text-muted);
+}
+
+.portal-design-shell input[type="checkbox"],
+.portal-design-shell input[type="radio"] {
+  accent-color: var(--ds-brand-blue);
+}
+
+.portal-design-shell .stat-grid > .stat-card:nth-child(n),
+.portal-design-shell .spec-stats > .spec-stat-card:nth-child(n) {
+  border-color: var(--ds-border);
+  background: var(--ds-surface);
+}
+
+.portal-design-shell .spec-stat-card > strong,
+.portal-design-shell .report-stat-row strong {
+  color: var(--ds-text-primary);
+}
+
+.portal-design-shell .spec-stat-card > small,
+.portal-design-shell .report-stat-row span,
+.portal-design-shell .family-header p,
+.portal-design-shell .family-header > span:nth-child(2) > small {
+  color: var(--ds-text-secondary);
+}
+
+.portal-design-shell .spec-record,
+.portal-design-shell .report-stat-row {
+  border-color: var(--ds-border);
+}
+
+.portal-design-shell .spec-record-copy small,
+.portal-design-shell .live-class-card p,
+.portal-design-shell .live-class-card small,
+.portal-design-shell .live-recording-card > small,
+.portal-design-shell .report-copy {
+  color: var(--ds-text-secondary);
+  font-size: var(--ds-font-size-small);
+  line-height: var(--ds-line-height-body);
+}
+
+.portal-design-shell .spec-record-mark {
+  border-radius: var(--ds-radius-icon);
+  background: var(--ds-surface-soft);
+  color: var(--ds-brand-blue);
+}
+
+.portal-design-shell .spec-record-actions {
+  border-top-color: var(--ds-border);
+}
+
+.portal-design-shell .spec-record-actions .secondary-button {
+  min-height: 42px;
+  font-size: var(--ds-font-size-button);
+}
+
+.portal-design-shell .live-class-card,
+.portal-design-shell .live-recording-card {
+  padding: 20px;
+}
+
+.portal-design-shell .live-class-card h3 {
+  color: var(--ds-text-primary);
+  font-size: var(--ds-font-size-card-heading);
+}
+
+.portal-design-shell .live-video-grid > video,
+.portal-design-shell .live-peer-tile video,
+.portal-design-shell .live-recording-card video {
+  border-radius: var(--ds-radius-button);
+}
+
+.portal-design-shell .live-recording-controls {
+  border-color: #f2d8ab;
+  border-radius: var(--ds-radius-button);
+  background: #fff8e9;
+}
+
+.portal-design-shell .live-tool-tabs button,
+.portal-design-shell .live-document-toolbar button,
+.portal-design-shell .live-canvas-controls button {
+  min-height: 40px;
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface-soft);
+  color: var(--ds-text-primary);
+  transition: background var(--ds-transition), border-color var(--ds-transition);
+}
+
+.portal-design-shell .live-tool-tabs button[aria-pressed="true"] {
+  border-color: var(--ds-brand-blue);
+  background: var(--ds-brand-blue);
+  color: var(--ds-surface);
+}
+
+.portal-design-shell .live-tool-panel h3 {
+  color: var(--ds-text-primary);
+  font-size: var(--ds-font-size-card-heading);
+}
+
+.portal-design-shell .live-tool-panel textarea {
+  min-height: 130px;
+  font: inherit;
+  line-height: var(--ds-line-height-body);
+}
+
+.portal-design-shell .live-document-preview,
+.portal-design-shell .live-drawing-canvas {
+  border-color: var(--ds-border);
+  border-radius: var(--ds-radius-button);
+  background: var(--ds-surface);
+}
+
+.portal-design-shell .live-participants {
+  color: var(--ds-text-secondary);
+  font-size: var(--ds-font-size-small);
+}
+
+.portal-design-shell .family-header {
+  border-radius: var(--ds-radius-card);
+}
+
+.portal-design-shell .family-header > .avatar {
+  width: var(--ds-navbar-logo-size);
+  height: var(--ds-navbar-logo-size);
+  border: 2px solid #d6e5fa;
+}
+
+.portal-design-shell .family-header h2 {
+  font-size: var(--ds-font-size-card-heading);
+}
+
+.portal-design-shell .report-stat-row {
+  gap: var(--ds-space-md);
+}
+
+.portal-design-shell .report-stat-row strong {
+  font-size: 24px;
+}
+
+.portal-design-shell .report-stat-row span {
+  font-size: var(--ds-font-size-label);
+}
+
+.portal-design-shell .family-planner-grid > .panel,
+.portal-design-shell .homeops-two-column > .panel {
+  border-radius: var(--ds-radius-card);
+}
+
+.portal-design-shell .family-planner-days label {
+  min-height: 38px;
+  padding: 6px 10px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-sm);
+  background: var(--ds-surface-soft);
+  color: var(--ds-text-secondary);
+  font-size: var(--ds-font-size-label);
+}
+
+.portal-design-shell .family-planner-record-actions {
+  gap: var(--ds-space-xs);
+}
+
+.portal-design-shell .family-planner-record-actions .secondary-button {
+  min-height: 36px;
+  font-size: var(--ds-font-size-label);
+}
+
+.portal-design-shell .homeops-profile-switch > div strong {
+  color: var(--ds-text-primary);
+  font-size: var(--ds-font-size-body);
+}
+
+.portal-design-shell .homeops-profile-switch > div small {
+  color: var(--ds-text-secondary);
+  font-size: var(--ds-font-size-label);
+}
+
+.portal-design-shell .public-feature-card {
+  padding: var(--ds-card-padding);
+}
+
+.portal-design-shell .public-feature-card h2 {
+  color: var(--ds-text-primary);
+}
+
+.portal-design-shell .public-feature-card p {
+  color: var(--ds-text-secondary);
+}
+
+.portal-design-shell .public-plan-price {
+  color: var(--ds-text-primary) !important;
+}
+
+@media (max-width: 767px) {
+  .portal-design-shell .dashboard-grid,
+  .portal-design-shell .family-planner-grid,
+  .portal-design-shell .homeops-two-column,
+  .portal-design-shell .adaptive-profile-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .portal-design-shell .spec-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .portal-design-shell .live-class-card,
+  .portal-design-shell .family-header {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .portal-design-shell .live-class-card > .secondary-button,
+  .portal-design-shell .spec-record-actions .secondary-button {
+    width: 100%;
+  }
+
+  .portal-design-shell .report-stat-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .portal-design-shell .panel,
+  .portal-design-shell .spec-stat-card,
+  .portal-design-shell .live-class-card,
+  .portal-design-shell .live-recording-card,
+  .portal-design-shell .public-feature-card {
+    padding: 20px;
+  }
+}
+
+.identity-design-shell .button-primary {
+  background: var(--ds-brand-blue);
+  box-shadow: var(--ds-shadow-button);
+}
+
+.identity-design-shell .button-primary:hover {
+  background: var(--ds-brand-blue-hover);
+}
+
+.identity-design-shell .secondary-button {
+  border-color: var(--ds-border);
+  background: var(--ds-surface);
+  color: var(--ds-text-primary);
+}
+
+.identity-design-shell .secondary-button:hover {
+  border-color: var(--ds-brand-teal);
+  background: #e8f8f6;
 }
 
 @media (min-width: 768px) {

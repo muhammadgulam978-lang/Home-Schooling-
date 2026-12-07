@@ -208,6 +208,15 @@ let realtimeSocket = null;
 let realtimeSocketAuthenticated = false;
 let realtimeReconnectTimer = null;
 let schoolworkReportRows = [];
+let homeSchoolAdminState = {
+  activeTab: "calendar",
+  month: new Date(new Date().getFullYear(), new Date().getMonth(), 1),
+  learners: [],
+  events: [],
+  audit: [],
+  google: null,
+  editingEventId: null,
+};
 function connectRealtime() {
   const hasSession = Boolean(localStorage.getItem("edupilotApiUser"));
   if (realtimeSocket && !hasSession) {
@@ -232,6 +241,12 @@ function connectRealtime() {
             realtimeSocketAuthenticated = true;
             if (joinedLiveClassId) socket.send(JSON.stringify({ type: "live-class-join", classId: joinedLiveClassId }));
           }
+          return;
+        }
+        if (["calendar-updated", "learners-updated", "attendance-updated"].includes(message.type)
+            && currentApiUser()?.role === "system"
+            && learningRoute === "homeschool-admin") {
+          void renderHomeSchoolAdminPage();
           return;
         }
         if (message.type === "live-class-list-updated") {
@@ -669,7 +684,7 @@ const workspaceExtraRoutes = {
   "Content operations": ["assessment-blueprint", "academic-studio", "assessment-studio", "academic-year", "learning-materials", "assignments-hub", "exams-reports", "tutor-management", "assessment-intelligence"],
   "Academy operations": ["content-ingestion", "academic-studio", "assessment-studio", "gamification-admin", "analytics-overview", "academic-year", "assignments-hub", "exams-reports", "tutor-management", "assessment-intelligence", "competition-center", "analytics-studio"],
   "Finance operations": ["invoices"],
-  "System operations": ["platform-controls", "interoperability-hub", "analytics-overview", "school-admin-settings", "platform-architecture", "development-roadmap", "analytics-studio", "competition-center"],
+  "System operations": ["platform-controls", "interoperability-hub", "analytics-overview", "school-admin-settings", "platform-architecture", "development-roadmap", "analytics-studio", "competition-center", "homeschool-admin"],
 };
 
 const workspaceHomeRoutes = {
@@ -771,6 +786,7 @@ const screenCatalog = [
   ["A85", "Student learning", "Experiential project studio", "experiential-studio", "Student, parent, teacher and tutor"],
   ["A86", "Student learning", "Advanced learning analytics", "analytics-studio", "Student, parent, teacher, tutor and admin"],
   ["A87", "Student learning", "Digital twin and learning passport", "learning-systems", "Student, parent, teacher and tutor"],
+  ["A88", "System operations", "Home School calendar and attendance", "homeschool-admin", "Super Admin"],
 ];
 
 const specScreenByRoute = Object.fromEntries(
@@ -2469,7 +2485,7 @@ function renderPlatformArchitecturePage() {
   const domains = [
     ["Browser application and API", "Node.js 22 · Express · static browser UI · authenticated account and tenant APIs", "Compose service"],
     ["EduPilot database", "PostgreSQL 16 · account, learning, billing, operation, and audit records", "Compose service"],
-    ["Standalone Home School service", "Separate Node service and homeschool_service PostgreSQL database", "Compose service"],
+    ["Home School administration", "Super Admin workspace with its own homeschool_service PostgreSQL database", "Integrated app"],
     ["Upload malware scanning", "ClamAV clamd INSTREAM protocol; uploads fail closed if scanning is unavailable", "Compose service"],
     ["Encrypted database backups", "pg_dump custom archives · AES-256-GCM · 30-day local retention · CLI restore", "Operator workflow"],
   ];
@@ -2480,7 +2496,7 @@ function renderPlatformArchitecturePage() {
     ["Backup format", "PostgreSQL custom dump encrypted using AES-256-GCM"],
     ["Local orchestration", "Docker Compose with persistent database, key, upload, recording, and backup storage"],
   ];
-  return `<div class="sample-banner">${icon("shield")}<span>This is the local Docker Compose deployment actually supplied by the repository. It is not a public or production deployment; configure production TLS, secrets, access controls, monitoring, and recovery separately.</span></div><section class="panel">${cardHeader("Running local topology", '<span class="subtle-label">DOCKER COMPOSE · LOCAL ONLY</span>')}<div class="spec-record-list">${domains.map(([title, detail, status]) => renderHomeOperationsRecord(title, detail, status)).join("")}</div><p class="report-copy">Start the stack with <code>docker compose up --build</code>. PostgreSQL creates two separate databases; the Home School service remains a separate app. The ClamAV service is internal to the Compose network. Local encrypted backups are written to <code>private-backups/</code>.</p></section><section class="panel">${cardHeader("Implemented local stack")}<div class="spec-record-list">${stack.map(([title, detail]) => renderHomeOperationsRecord(title, detail, "Included in Compose")).join("")}</div></section><div class="adaptive-profile-grid"><section class="panel">${cardHeader("Operational controls and limits")}<div class="spec-record-list">${renderHomeOperationsRecord("Upload scanning", "All Multer upload endpoints use ClamAV; a clean scan is required before storage or use.", "Fail closed")}${renderHomeOperationsRecord("Database backups", "Both configured PostgreSQL databases are encrypted, retained for 30 days, and verified before CLI restore.", "Local operator only")}${renderHomeOperationsRecord("Authorization", "Application APIs enforce roles and account/tenant filters; PostgreSQL row-level security and independent tenant-isolation certification are not configured.", "Application enforced")}</div></section><section class="panel">${cardHeader("Not included in this local deployment")}<div class="spec-record-list">${renderHomeOperationsRecord("Public hosting and TLS", "No public domain, certificate issuance, edge proxy, or secret manager is provisioned.", "Not deployed")}${renderHomeOperationsRecord("Redis, vector search, and worker queues", "The earlier proposed services are not part of this Compose stack.", "Not deployed")}${renderHomeOperationsRecord("Monitoring and alerting", "No external telemetry, incident response, or managed-service SLA is configured.", "Not deployed")}</div></section></div>`;
+  return `<div class="sample-banner">${icon("shield")}<span>This is the local Docker Compose deployment actually supplied by the repository. It is not a public or production deployment; configure production TLS, secrets, access controls, monitoring, and recovery separately.</span></div><section class="panel">${cardHeader("Running local topology", '<span class="subtle-label">DOCKER COMPOSE · LOCAL ONLY</span>')}<div class="spec-record-list">${domains.map(([title, detail, status]) => renderHomeOperationsRecord(title, detail, status)).join("")}</div><p class="report-copy">Start the stack with <code>docker compose up --build</code>. PostgreSQL creates separate EduPilot and Home School databases; Super Admin manages Home School records inside the main app. The ClamAV service is internal to the Compose network. Local encrypted backups are written to <code>private-backups/</code>.</p></section><section class="panel">${cardHeader("Implemented local stack")}<div class="spec-record-list">${stack.map(([title, detail]) => renderHomeOperationsRecord(title, detail, "Included in Compose")).join("")}</div></section><div class="adaptive-profile-grid"><section class="panel">${cardHeader("Operational controls and limits")}<div class="spec-record-list">${renderHomeOperationsRecord("Upload scanning", "All Multer upload endpoints use ClamAV; a clean scan is required before storage or use.", "Fail closed")}${renderHomeOperationsRecord("Database backups", "Both configured PostgreSQL databases are encrypted, retained for 30 days, and verified before CLI restore.", "Local operator only")}${renderHomeOperationsRecord("Authorization", "Application APIs enforce roles and account/tenant filters; PostgreSQL row-level security and independent tenant-isolation certification are not configured.", "Application enforced")}</div></section><section class="panel">${cardHeader("Not included in this local deployment")}<div class="spec-record-list">${renderHomeOperationsRecord("Public hosting and TLS", "No public domain, certificate issuance, edge proxy, or secret manager is provisioned.", "Not deployed")}${renderHomeOperationsRecord("Redis, vector search, and worker queues", "The earlier proposed services are not part of this Compose stack.", "Not deployed")}${renderHomeOperationsRecord("Monitoring and alerting", "No external telemetry, incident response, or managed-service SLA is configured.", "Not deployed")}</div></section></div>`;
 }
 
 function renderDevelopmentRoadmapPage() {
@@ -3246,6 +3262,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
   }
   if (!workspaceAreas.includes(navArea) || activeRoute === "screen-index") navArea = lastWorkspaceArea;
   if (activeRoute === "family-setup") navArea = "Parent portal";
+  if (activeRoute === "homeschool-admin" && account?.role === "system") navArea = "System operations";
   const workspace = navArea.startsWith("Parent") ? "Parent & family workspace"
     : navArea === "Home School learner" ? "Home School · Learner"
     : navArea.startsWith("Tutor") ? `${isTeacher ? "Teacher" : "Tutor"} workspace`
@@ -3321,6 +3338,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["Learning analytics", "chart", "analytics-overview"],
       ["Audit & integrations", "settings", "audit-integrations"], ["Content review", "check", "content-approval"],
       ["Finance operations", "credit", "finance-reconciliation"],
+      ["Home School calendar and attendance", "calendar", "homeschool-admin"],
     ],
   };
   const screenNavigation = roleNavigation[navArea] ?? navigation.map(({ label, icon: itemIcon, route }) => [label, itemIcon, route]);
@@ -3382,8 +3400,19 @@ function renderShell(content, title, subtitle = "Your learning space") {
     : "";
   const cosmeticClass = activeCosmetic === "study-theme" ? "student-cosmetic-study-theme" : "";
   const avatarCosmeticClass = activeCosmetic === "avatar-frame" ? "student-cosmetic-avatar-frame" : "";
+  const studentDesignRoutes = [
+    "dashboard", "courses", "course-detail", "diagnostic", "diagnostic-question",
+    "results", "learner-catalog", "lesson", "tutor", "source-viewer", "practice",
+    "study-plan", "progress",
+  ];
+  const portalDesignRoutes = [
+    "live-classes", "class-details", "classroom", "recordings", "parent-dashboard",
+    "parent-report", "plan-subscription", "checkout", "invoices", "family-planner",
+    "family-records", "academic-year", "timetable-attendance", "parent-monitoring",
+    "family-rewards", "family-insights",
+  ];
   return `
-    <div class="app-shell ${cosmeticClass}">
+    <div class="app-shell ${cosmeticClass} ${["family-setup", "account-profile"].includes(activeRoute) ? "identity-design-shell" : ""} ${studentDesignRoutes.includes(activeRoute) ? "student-design-shell" : ""} ${portalDesignRoutes.includes(activeRoute) ? "portal-design-shell" : ""}">
       <div class="sidebar-backdrop" data-action="close-menu"></div>
       <aside class="sidebar" id="sidebar" aria-label="Main navigation">
         <a class="brand" href="#dashboard" aria-label="EduPilot Academy home">
@@ -4063,7 +4092,6 @@ function renderFamilyPlannerPage(route) {
     ${leaderboardConsentPanel}
     ${rewardApprovalPanel}
     <div class="spec-stats"><article class="spec-stat-card"><strong>${data.routines.filter((item) => item.isActive).length}</strong><small>Active weekly routines</small></article><article class="spec-stat-card"><strong>${data.goals.filter((item) => item.status === "active").length}</strong><small>Active family goals</small></article><article class="spec-stat-card"><strong>${upcoming}</strong><small>Upcoming activities</small></article><article class="spec-stat-card"><strong>PKR ${(monthExpenses / 100).toLocaleString("en-PK", { maximumFractionDigits: 2 })}</strong><small>Expenses this month</small></article></div>
-    <div class="spec-record-actions"><a class="secondary-button" href="/homeschool" target="_blank" rel="noopener noreferrer">Open Home School admin calendar and attendance ${icon("arrow")}</a></div>
     <div class="family-planner-grid">
       <section class="panel">${cardHeader("Create a weekly routine")}<form class="mock-form" data-form="family-planner" data-planner-kind="routine"><div class="mock-fields">
         <label class="mock-field"><span>Routine name</span><input name="title" maxlength="120" required></label>
@@ -4442,7 +4470,7 @@ function renderHomeSchoolPage(route) {
       title: "Family learning calendar",
       subtitle: "FAMILY ROUTINE DEMO · ADMIN CALENDAR SEPARATE",
       content: `<div class="sample-banner">${icon("calendar")}<span>These family learning blocks are an illustrative routine planner, not the Home School admin calendar or an attendance record. Official events and attendance are maintained in the separate service.</span></div>
-        <section class="panel">${cardHeader("Home School calendar and attendance")}<p>Open the standalone service to manage the shared learner roster, schedule, and admin-recorded attendance.</p><div class="spec-record-actions"><a class="button button-primary" href="/homeschool" target="_blank" rel="noopener noreferrer">Open Home School admin ${icon("arrow")}</a></div></section>
+        <section class="panel">${cardHeader("Home School calendar and attendance")}<p>Shared calendar events and administrator-recorded attendance are managed by a Super Admin. Your family learning blocks below remain private to your family account.</p></section>
         <section class="panel">${cardHeader("Today's sample learning blocks")}<div class="home-calendar-actions"><button class="secondary-button" type="button" data-home-action="reschedule-all">Reschedule unfinished blocks</button><button class="secondary-button" type="button" data-home-action="pause-day">Pause remaining day</button></div>${renderHomeBlocks(state.blocks)}</section>`,
     },
     "home-today": {
@@ -4744,7 +4772,7 @@ const specPageData = {
     notice: "Local sandbox checkout activates a one-month plan only after a signed successful payment response; production payments and auto-renewal are disabled.",
     stats: [["Monthly", "Billing interval"], ["PKR", "Offer currency"], ["JazzCash sandbox", "Local payment method"]],
     section: "Plans and subscriptions",
-    items: [["Academy Core", "Courses and guided practice only.", "PKR 1,500 / month"], ["Live Learning", "Live classes only.", "PKR 5,000 / month"], ["Family Home School", "Family planner only; separate Home School admin access is not included.", "PKR 3,000 / month"], ["Plan activation", "Verified payment records one month and unlocks only the named feature area.", "No auto-renewal"]],
+    items: [["Academy Core", "Courses and guided practice only.", "PKR 1,500 / month"], ["Live Learning", "Live classes only.", "PKR 5,000 / month"], ["Family Home School", "Family planner only; Super Admin operations are not a family subscription entitlement.", "PKR 3,000 / month"], ["Plan activation", "Verified payment records one month and unlocks only the named feature area.", "No auto-renewal"]],
     action: "Review monthly plans",
     links: [["Choose a plan", "checkout"], ["View invoices", "invoices"]],
   },
@@ -5612,6 +5640,247 @@ async function renderFamilyCollaborationPage(route) {
   }
 }
 
+function homeSchoolLocalDateTime(value) {
+  const date = value ? new Date(value) : new Date(Date.now() + 60 * 60 * 1000);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+
+function renderHomeSchoolEventForm(event = null) {
+  const activeLearners = homeSchoolAdminState.learners.filter((learner) => learner.active);
+  const selectedIds = new Set((event?.learners || []).map((learner) => learner.id));
+  const startsAt = event?.startsAt ? new Date(event.startsAt) : new Date(Date.now() + 60 * 60 * 1000);
+  const endsAt = event?.endsAt ? new Date(event.endsAt) : new Date(startsAt.getTime() + 60 * 60 * 1000);
+  const timezone = event?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  return `<section class="panel home-school-admin-form">${cardHeader(event ? "Edit calendar event" : "Schedule an event")}
+    <form class="mock-form" data-form="home-school-event" data-event-id="${escapeHtml(event?.id || "")}" data-updated-at="${escapeHtml(event?.updatedAt || "")}">
+      <div class="mock-fields">
+        <label class="mock-field"><span>Event title</span><input name="title" maxlength="180" value="${escapeHtml(event?.title || "")}" required></label>
+        <label class="mock-field"><span>Location</span><input name="location" maxlength="240" value="${escapeHtml(event?.location || "")}"></label>
+        <label class="mock-field"><span>Starts</span><input name="startsAt" type="datetime-local" value="${homeSchoolLocalDateTime(startsAt)}" required></label>
+        <label class="mock-field"><span>Ends</span><input name="endsAt" type="datetime-local" value="${homeSchoolLocalDateTime(endsAt)}" required></label>
+        <label class="mock-field"><span>Time zone</span><input name="timezone" maxlength="80" value="${escapeHtml(timezone)}" required></label>
+        <label class="mock-field"><span>Description</span><textarea name="description" rows="3" maxlength="2000">${escapeHtml(event?.description || "")}</textarea></label>
+        <fieldset class="mock-field home-school-learner-checks"><legend>Assign active learners</legend>
+          ${activeLearners.length ? activeLearners.map((learner) => `<label class="mock-check"><input type="checkbox" name="learnerIds" value="${escapeHtml(learner.id)}" ${selectedIds.has(learner.id) ? "checked" : ""}><span>${escapeHtml(learner.displayName)}${learner.grade ? ` · ${escapeHtml(learner.grade)}` : ""}</span></label>`).join("") : '<p class="field-hint">Add an active learner before scheduling an event.</p>'}
+        </fieldset>
+      </div>
+      <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit" ${activeLearners.length ? "" : "disabled"}>${event ? "Save event changes" : "Create event"}</button>${event ? '<button class="secondary-button" type="button" data-hs-action="cancel-edit">Cancel</button>' : ""}</div>
+    </form>
+  </section>`;
+}
+
+function renderHomeSchoolCalendarEvent(event) {
+  const syncStatus = event.syncStatus || "local";
+  const attendanceRows = event.learners.length
+    ? event.learners.map((learner) => `<form class="home-school-attendance-row" data-form="home-school-attendance" data-event-id="${escapeHtml(event.id)}" data-learner-id="${escapeHtml(learner.id)}">
+        <div><strong>${escapeHtml(learner.name)}</strong><small>${escapeHtml(learner.grade || "Grade not set")}</small></div>
+        <label class="mock-field"><span>Attendance</span><select name="status"><option value="unmarked" ${!learner.attendance ? "selected" : ""}>Unmarked</option><option value="present" ${learner.attendance === "present" ? "selected" : ""}>Present</option><option value="absent" ${learner.attendance === "absent" ? "selected" : ""}>Absent</option><option value="excused" ${learner.attendance === "excused" ? "selected" : ""}>Excused</option></select></label>
+        <label class="mock-field"><span>Note</span><input name="note" maxlength="500" value="${escapeHtml(learner.attendanceNote || "")}" placeholder="Optional"></label>
+        <button class="secondary-button" type="submit">Save attendance</button>
+      </form>`).join("")
+    : '<p class="empty-state">No learners are assigned to this event.</p>';
+  const conflict = event.hasConflict
+    ? `<div class="inline-notice" role="status"><strong>Google Calendar conflict.</strong> ${escapeHtml(event.googleConflict?.title || event.syncError || "Resolve which version to keep.")}<div class="spec-record-actions"><button class="secondary-button" type="button" data-hs-action="resolve-conflict" data-event-id="${escapeHtml(event.id)}" data-keep="homeschool">Keep Home School version</button><button class="secondary-button" type="button" data-hs-action="resolve-conflict" data-event-id="${escapeHtml(event.id)}" data-keep="google">Keep Google version</button></div></div>`
+    : "";
+  return `<article class="panel home-school-event">
+    <div class="home-school-event-heading"><div><p class="eyebrow">${escapeHtml(new Date(event.startsAt).toLocaleString())} · ${escapeHtml(event.timezone)}</p><h3>${escapeHtml(event.title)}</h3><p>${escapeHtml(event.description || "No description")}</p>${event.location ? `<small>${escapeHtml(event.location)}</small>` : ""}</div><span class="status-chip ${syncStatus === "synced" ? "status-complete" : "status-progress"}">${escapeHtml(syncStatus.replaceAll("_", " "))}</span></div>
+    ${event.syncError && !event.hasConflict ? `<p class="inline-notice" role="alert">${escapeHtml(event.syncError)}</p>` : ""}
+    ${conflict}
+    <details class="home-school-attendance"><summary>Attendance · ${event.learners.length} learner${event.learners.length === 1 ? "" : "s"}</summary><div class="home-school-attendance-list">${attendanceRows}</div></details>
+    <div class="spec-record-actions"><button class="secondary-button" type="button" data-hs-action="edit-event" data-event-id="${escapeHtml(event.id)}">Edit</button><button class="secondary-button" type="button" data-hs-action="delete-event" data-event-id="${escapeHtml(event.id)}">Delete</button></div>
+  </article>`;
+}
+
+function renderHomeSchoolAdminContent() {
+  const state = homeSchoolAdminState;
+  const activeLearners = state.learners.filter((learner) => learner.active);
+  const tabs = [
+    ["calendar", "Calendar and attendance"],
+    ["learners", "Learner roster"],
+    ["activity", "Activity history"],
+  ];
+  const tabBar = `<nav class="home-school-admin-tabs" aria-label="Home School administration">${tabs.map(([id, label]) => `<button class="${state.activeTab === id ? "button button-primary" : "secondary-button"}" type="button" data-hs-action="tab" data-tab="${id}" aria-current="${state.activeTab === id ? "page" : "false"}">${label}</button>`).join("")}</nav>`;
+  const google = state.google || {};
+  const googlePanel = `<section class="panel home-school-google">${cardHeader("Google Calendar sync", `<span class="status-chip ${google.connected ? "status-complete" : "status-progress"}">${google.connected ? "Connected" : google.configured ? "Not connected" : "Not configured"}</span>`)}
+    <p>${google.connected ? `Connected account: ${escapeHtml(google.email)}${google.calendarId ? ` · calendar ${escapeHtml(google.calendarId)}` : ""}` : google.configured ? "Connect a Google account to synchronize calendar events." : "Calendar and attendance work without Google credentials. An operator must configure OAuth settings before connecting."}</p>
+    ${google.lastSyncAt ? `<small>Last sync: ${escapeHtml(new Date(google.lastSyncAt).toLocaleString())}</small>` : ""}
+    ${google.lastSyncError ? `<p class="inline-notice" role="alert">${escapeHtml(google.lastSyncError)}</p>` : ""}
+    <div class="spec-record-actions">${google.connected
+      ? `<button class="button button-primary" type="button" data-hs-action="google-sync">Sync now</button><button class="secondary-button" type="button" data-hs-action="google-disconnect">Disconnect Google Calendar</button>`
+      : `<a class="button button-primary ${google.configured ? "" : "is-disabled"}" ${google.configured ? 'href="/api/homeschool-admin/google/connect"' : 'aria-disabled="true"'}>Connect Google Calendar</a>`}</div>
+  </section>`;
+  if (state.activeTab === "learners") {
+    const rows = state.learners.map((learner) => `<div class="home-school-learner-row"><div><strong>${escapeHtml(learner.displayName)}</strong><small>${escapeHtml(learner.grade || "Grade not set")} · Added ${escapeHtml(new Date(learner.createdAt).toLocaleDateString())}</small></div><span class="status-chip ${learner.active ? "status-complete" : "status-progress"}">${learner.active ? "Active" : "Inactive"}</span><button class="secondary-button" type="button" data-hs-action="toggle-learner" data-learner-id="${escapeHtml(learner.id)}" data-active="${String(!learner.active)}">${learner.active ? "Deactivate" : "Activate"}</button></div>`).join("");
+    return `${tabBar}<div class="sample-banner">${icon("shield")}<span>These actions use the existing Home School database. Existing learners and attendance records are retained; only a Super Admin can access this workspace.</span></div>
+      <section class="panel">${cardHeader("Add a learner")}<form class="mock-form" data-form="home-school-learner"><div class="mock-fields"><label class="mock-field"><span>Learner name</span><input name="displayName" maxlength="120" required></label><label class="mock-field"><span>Grade</span><input name="grade" maxlength="80" placeholder="Optional"></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Add learner</button></div></form></section>
+      <section class="panel">${cardHeader("Learner roster", `<span class="status-chip status-complete">${activeLearners.length} active</span>`)}<div class="home-school-learner-list">${rows || '<p class="empty-state">No learners have been added yet.</p>'}</div></section>`;
+  }
+  if (state.activeTab === "activity") {
+    const activityRows = state.audit.map((item) => `<article class="home-school-audit-row"><div><strong>${escapeHtml(item.action.replaceAll(".", " "))}</strong><small>${escapeHtml(item.adminName || "Super Admin")} · ${escapeHtml(item.targetType)} · ${escapeHtml(item.targetId)}</small></div><time datetime="${escapeHtml(item.createdAt)}">${escapeHtml(new Date(item.createdAt).toLocaleString())}</time>${item.details && Object.keys(item.details).length ? `<details><summary>Details</summary><pre>${escapeHtml(JSON.stringify(item.details, null, 2))}</pre></details>` : ""}</article>`).join("");
+    return `${tabBar}<section class="panel">${cardHeader("Home School activity history", '<span class="subtle-label">LATEST 100 EVENTS</span>')}<div class="home-school-audit-list">${activityRows || '<p class="empty-state">No activity has been recorded yet.</p>'}</div></section>`;
+  }
+  const monthLabel = state.month.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  const monthControls = `<div class="home-school-month"><button class="secondary-button" type="button" data-hs-action="month" data-direction="-1" aria-label="Previous month">‹</button><h2>${escapeHtml(monthLabel)}</h2><button class="secondary-button" type="button" data-hs-action="month" data-direction="1" aria-label="Next month">›</button></div>`;
+  const events = state.events.map(renderHomeSchoolCalendarEvent).join("");
+  return `${tabBar}<div class="sample-banner">${icon("shield")}<span>Events, learner roster, attendance and audit history are stored in the dedicated Home School database. Google Calendar sync is optional; attendance is always recorded by an administrator.</span></div>
+    ${googlePanel}
+    ${renderHomeSchoolEventForm(state.events.find((event) => event.id === state.editingEventId) || null)}
+    <section class="panel">${cardHeader("Scheduled events", `<span class="status-chip status-complete">${state.events.length} event${state.events.length === 1 ? "" : "s"}</span>`)}${monthControls}<div class="home-school-event-list">${events || '<p class="empty-state">No events scheduled for this month.</p>'}</div></section>`;
+}
+
+async function renderHomeSchoolAdminPage() {
+  const app = document.querySelector("#app");
+  const route = window.location.hash.slice(1);
+  const title = "Home School administration";
+  const subtitle = "SUPER ADMIN · SHARED HOME SCHOOL RECORDS";
+  if (currentApiUser()?.role !== "system") {
+    app.innerHTML = renderShell(`<section class="panel home-gate">${icon("lock")}<h2>Super Admin access required</h2><p>Sign in with a Super Admin account to manage the Home School learner roster, calendar and attendance.</p><a class="button button-primary" href="#admin-login">Admin sign in ${icon("arrow")}</a></section>`, title, "RESTRICTED SYSTEM OPERATIONS");
+    return;
+  }
+  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading Home School records…</p></section>', title, subtitle);
+  try {
+    const monthStart = new Date(homeSchoolAdminState.month.getFullYear(), homeSchoolAdminState.month.getMonth(), 1);
+    const monthEnd = new Date(homeSchoolAdminState.month.getFullYear(), homeSchoolAdminState.month.getMonth() + 1, 1);
+    const query = new URLSearchParams({ from: monthStart.toISOString(), to: monthEnd.toISOString() });
+    const [status, learners, calendar, audit] = await Promise.all([
+      edupilotApi.request("/api/homeschool-admin/status"),
+      edupilotApi.request("/api/homeschool-admin/learners"),
+      edupilotApi.request(`/api/homeschool-admin/calendar?${query}`),
+      edupilotApi.request("/api/homeschool-admin/audit"),
+    ]);
+    if (window.location.hash.slice(1) !== route) return;
+    homeSchoolAdminState.google = status.google;
+    homeSchoolAdminState.learners = learners.learners;
+    homeSchoolAdminState.events = calendar.events;
+    homeSchoolAdminState.audit = audit.events;
+    const callbackResult = new URLSearchParams(window.location.search).get("homeschool_google");
+    const callbackMessages = {
+      connected: "Google Calendar connected.",
+      "not-configured": "Google Calendar OAuth is not configured.",
+      cancelled: "Google Calendar connection was cancelled.",
+      error: "Google Calendar could not be connected; check the server logs.",
+    };
+    if (callbackResult) {
+      window.history.replaceState(null, "", `${window.location.pathname}#homeschool-admin`);
+      showDemoToast(callbackMessages[callbackResult] || "Google Calendar connection returned.");
+    }
+    app.innerHTML = renderShell(renderHomeSchoolAdminContent(), title, subtitle);
+  } catch (error) {
+    if (window.location.hash.slice(1) !== route) return;
+    app.innerHTML = renderShell(`<section class="panel"><h2>Home School workspace unavailable</h2><p role="alert">${escapeHtml(error.message)}</p><p>Check that HOMESCHOOL_DATABASE_URL is configured and the existing Home School schema has been initialized.</p><button class="secondary-button" type="button" data-action="reload-workspace">Try again</button></section>`, title, subtitle);
+  }
+}
+
+async function handleHomeSchoolAdminAction(button) {
+  const action = button.dataset.hsAction;
+  if (action === "tab") {
+    homeSchoolAdminState.activeTab = button.dataset.tab || "calendar";
+    await renderHomeSchoolAdminPage();
+    return;
+  }
+  if (action === "month") {
+    homeSchoolAdminState.month = new Date(
+      homeSchoolAdminState.month.getFullYear(),
+      homeSchoolAdminState.month.getMonth() + Number(button.dataset.direction || 0),
+      1,
+    );
+    await renderHomeSchoolAdminPage();
+    return;
+  }
+  if (action === "edit-event") {
+    homeSchoolAdminState.editingEventId = button.dataset.eventId;
+    await renderHomeSchoolAdminPage();
+    return;
+  }
+  if (action === "cancel-edit") {
+    homeSchoolAdminState.editingEventId = null;
+    await renderHomeSchoolAdminPage();
+    return;
+  }
+  if (action === "delete-event" && !window.confirm("Delete this calendar event? Recorded attendance will be retained in the audit history.")) return;
+  if (action === "google-disconnect" && !window.confirm("Disconnect Google Calendar? Existing Home School events and attendance will be kept.")) return;
+  button.disabled = true;
+  try {
+    if (action === "toggle-learner") {
+      await edupilotApi.request(`/api/homeschool-admin/learners/${encodeURIComponent(button.dataset.learnerId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ active: button.dataset.active === "true" }),
+      });
+    } else if (action === "delete-event") {
+      await edupilotApi.request(`/api/homeschool-admin/calendar/${encodeURIComponent(button.dataset.eventId)}`, { method: "DELETE" });
+    } else if (action === "google-sync") {
+      await edupilotApi.request("/api/homeschool-admin/google/sync", { method: "POST", body: "{}" });
+    } else if (action === "google-disconnect") {
+      await edupilotApi.request("/api/homeschool-admin/google/disconnect", { method: "POST", body: "{}" });
+    } else if (action === "resolve-conflict") {
+      await edupilotApi.request(`/api/homeschool-admin/calendar/${encodeURIComponent(button.dataset.eventId)}/resolve-conflict`, {
+        method: "POST",
+        body: JSON.stringify({ keep: button.dataset.keep }),
+      });
+    } else {
+      return;
+    }
+    homeSchoolAdminState.editingEventId = null;
+    await renderHomeSchoolAdminPage();
+    showDemoToast("Home School records updated.");
+  } catch (error) {
+    showDemoToast(`Unable to update Home School records: ${error.message}`);
+    button.disabled = false;
+  }
+}
+
+async function handleHomeSchoolAdminForm(form) {
+  const type = form.dataset.form;
+  if (!["home-school-event", "home-school-learner", "home-school-attendance"].includes(type)) return false;
+  const values = new FormData(form);
+  const feedback = form.querySelector(".mock-feedback");
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
+  if (feedback) feedback.textContent = "Saving…";
+  try {
+    if (type === "home-school-event") {
+      const eventId = form.dataset.eventId;
+      const body = {
+        title: String(values.get("title") || "").trim(),
+        description: String(values.get("description") || "").trim(),
+        location: String(values.get("location") || "").trim(),
+        startsAt: new Date(String(values.get("startsAt") || "")).toISOString(),
+        endsAt: new Date(String(values.get("endsAt") || "")).toISOString(),
+        timezone: String(values.get("timezone") || "UTC").trim(),
+        learnerIds: values.getAll("learnerIds").map(String),
+      };
+      if (eventId) body.expectedUpdatedAt = form.dataset.updatedAt;
+      await edupilotApi.request(`/api/homeschool-admin/calendar${eventId ? `/${encodeURIComponent(eventId)}` : ""}`, {
+        method: eventId ? "PUT" : "POST",
+        body: JSON.stringify(body),
+      });
+      homeSchoolAdminState.editingEventId = null;
+    } else if (type === "home-school-learner") {
+      await edupilotApi.request("/api/homeschool-admin/learners", {
+        method: "POST",
+        body: JSON.stringify({
+          displayName: String(values.get("displayName") || "").trim(),
+          grade: String(values.get("grade") || "").trim(),
+        }),
+      });
+    } else {
+      await edupilotApi.request(`/api/homeschool-admin/calendar/${encodeURIComponent(form.dataset.eventId)}/attendance/${encodeURIComponent(form.dataset.learnerId)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          status: String(values.get("status") || "unmarked"),
+          note: String(values.get("note") || "").trim(),
+        }),
+      });
+    }
+    await renderHomeSchoolAdminPage();
+    showDemoToast("Home School records saved.");
+  } catch (error) {
+    if (feedback) feedback.textContent = error.message;
+    if (button) button.disabled = false;
+  }
+  return true;
+}
+
 function renderHomeOperationsPage(route) {
   const screen = specScreenByRoute[route];
   if (!screen || !["family-records", "academic-year", "learning-materials", "timetable-attendance", "assignments-hub", "exams-reports", "parent-monitoring", "family-rewards", "development-library", "tutor-management", "ai-learning-center", "school-admin-settings"].includes(route)) return null;
@@ -5625,14 +5894,8 @@ function renderHomeOperationsPage(route) {
   if (route === "timetable-attendance") {
     return {
       title: screen.title,
-      subtitle: "HOMESCHOOL SERVICE · SEPARATE DATABASE",
-      content: `<div class="sample-banner">${icon("shield")}<span>Calendar events and attendance are no longer stored as EduPilot demo data. New records belong to the standalone Home School service; existing local demo entries are not imported.</span></div>
-        <section class="panel">
-          <div class="panel-heading"><div><p class="eyebrow">STANDALONE SERVICE</p><h2>Home School calendar and attendance</h2></div><span class="status-chip status-complete">PostgreSQL-backed</span></div>
-          <p>Home School administrators manage the learner roster, schedule, and attendance in a separate workspace and database. Attendance is recorded by the admin, not inferred from a device or Google Calendar.</p>
-          <div class="spec-record-actions"><a class="button button-primary" href="/homeschool" target="_blank" rel="noopener noreferrer">Open Home School admin ${icon("arrow")}</a></div>
-          <p class="demo-disclaimer">A separate Home School administrator account is required. Google Calendar sync is optional and appears after the service operator configures OAuth.</p>
-        </section>`,
+      subtitle: "ADMIN-MANAGED CALENDAR · FAMILY PLANNER REMAINS PRIVATE",
+      content: `<section class="panel"><h2>Home School events and attendance</h2><p>Shared events, roster management and attendance are handled in the Super Admin workspace. Family learning routines remain available in your private family planner.</p><a class="secondary-button" href="#family-planner">Open family planner ${icon("arrow")}</a></section>`,
     };
   }
   const state = readHomeOperationsState();
@@ -5806,7 +6069,7 @@ function renderHomeOperationsPage(route) {
       <section class="panel">${cardHeader("Learning goals and tutor communication")}<div class="spec-record-list">${goalRows || '<p class="empty-state">Set a goal for the active learner.</p>'}${messageRows || ""}</div><form class="mock-form" data-form="home-ops" data-home-flow="send-tutor-message"><div class="mock-fields"><label class="mock-field"><span>Message topic</span><select name="subject" required>${optionList(["Learning plan check-in", "Assignment question", "Schedule adjustment", "General progress"])}</select></label><label class="mock-field"><span>Message preview</span><textarea name="note" rows="2" maxlength="400" placeholder="Fictional note only" required></textarea></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save tutor message preview</button></div></form></section>
       <div class="homeops-two-column"><section class="panel">${cardHeader("Parent notifications and privacy")}<p class="report-copy">Choose a local preference; no email, SMS, push notification, or public ranking is sent.</p><form class="mock-form" data-form="home-ops" data-home-flow="save-parent-settings"><div class="mock-fields"><label class="mock-field"><span>Notification preference</span><select name="notifications" required>${["In-app preview", "Email · not connected", "SMS · not connected", "Off"].map((item) => `<option ${state.parentSettings.notifications === item ? "selected" : ""}>${escapeHtml(item)}</option>`).join("")}</select></label><label class="mock-check"><input name="assignmentAlerts" type="checkbox" ${state.parentSettings.assignmentAlerts ? "checked" : ""}><span>Assignment reminders</span></label><label class="mock-check"><input name="attendanceAlerts" type="checkbox" ${state.parentSettings.attendanceAlerts ? "checked" : ""}><span>Attendance summaries</span></label><label class="mock-check"><input name="leaderboardOptIn" type="checkbox" ${state.parentSettings.leaderboardOptIn ? "checked" : ""}><span>Opt this demo learner into fictional leaderboard previews</span></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save preference</button></div></form></section>
       <section class="panel">${cardHeader("Learning expense note")}<form class="mock-form" data-form="home-ops" data-home-flow="add-expense"><div class="mock-fields"><label class="mock-field"><span>Expense description</span><input name="title" maxlength="100" placeholder="e.g. Art materials · demo" required></label><label class="mock-field"><span>Category</span><select name="category" required>${optionList(["Books and materials", "Tutor planning note", "Trip budget", "Other"])}</select></label><label class="mock-field"><span>Amount note</span><input name="amount" placeholder="Optional sample amount"></label><label class="mock-field"><span>Date</span><input name="date" type="date" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save expense note</button></div></form><div class="spec-record-list">${expenseRows || '<p class="empty-state">No demo expense notes.</p>'}</div></section></div>
-      <section class="panel">${cardHeader("Family activity report")}<div class="spec-record-actions"><button class="button button-primary" type="button" data-homeops-action="download-family-report">Download family activity CSV</button></div><p class="demo-disclaimer">The fictional activity export excludes calendar and attendance records, which are managed in the separate Home School service.</p></section>`;
+      <section class="panel">${cardHeader("Family activity report")}<div class="spec-record-actions"><button class="button button-primary" type="button" data-homeops-action="download-family-report">Download family activity CSV</button></div><p class="demo-disclaimer">The fictional activity export excludes calendar and attendance records, which are managed in the Super Admin Home School workspace.</p></section>`;
   } else if (route === "family-rewards") {
     const rewards = readLearningDemoState().rewards ?? { xp: 0, coins: 0, completedChallenges: [], redeemedRewards: [] };
     const rewardRows = (state.rewardRequests ?? []).filter((item) => item.profileId === learner.id).map((item) => renderHomeOperationsRecord(
@@ -8036,6 +8299,14 @@ function render() {
     void renderSignedInStudentLeaderboard();
     return;
   }
+  if (route === "homeschool-admin") {
+    void renderHomeSchoolAdminPage();
+    return;
+  }
+  if (route === "timetable-attendance" && account?.role === "system") {
+    window.location.hash = "homeschool-admin";
+    return;
+  }
   if (route === "educator-applications") {
     void renderEducatorApplicationsPage();
     return;
@@ -8083,6 +8354,7 @@ function render() {
     "academic-year": "Curriculum and academic year",
     "learning-materials": "Teaching materials",
     "timetable-attendance": "Timetable and attendance",
+    "homeschool-admin": "Home School administration",
     "assignments-hub": "Assignments and homework",
     "exams-reports": "Exams and report cards",
     "parent-monitoring": "Parent monitoring",
@@ -8330,6 +8602,11 @@ function startLocalExamCountdown(output, expiresAt) {
 }
 
 document.addEventListener("click", async (event) => {
+  const homeSchoolAction = event.target.closest("[data-hs-action]");
+  if (homeSchoolAction) {
+    await handleHomeSchoolAdminAction(homeSchoolAction);
+    return;
+  }
   const liveToolButton = event.target.closest("[data-live-tool]");
   if (liveToolButton) {
     const selectedTool = liveToolButton.dataset.liveTool;
@@ -10054,6 +10331,7 @@ document.addEventListener("submit", async (event) => {
   const form = event.target.closest("[data-form]");
   if (!form) return;
   event.preventDefault();
+  if (await handleHomeSchoolAdminForm(form)) return;
   const submitter = event.submitter;
   if (["public-contact", "public-content-editor"].includes(form.dataset.form)) {
     await handlePublicSiteForm(form);
