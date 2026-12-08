@@ -3403,16 +3403,29 @@ function renderShell(content, title, subtitle = "Your learning space") {
   const studentDesignRoutes = [
     "dashboard", "courses", "course-detail", "diagnostic", "diagnostic-question",
     "results", "learner-catalog", "lesson", "tutor", "source-viewer", "practice",
-    "study-plan", "progress",
+    "study-plan", "progress", "adaptive-profile", "ai-assistant-lab",
+    "learning-experience-hub", "learning-materials", "exams-reports",
+    "development-library", "ai-learning-center", "learning-intelligence",
+    "recommendation-center", "competition-center", "assessment-intelligence",
+    "tutor-agent-hub", "experiential-studio", "analytics-studio", "learning-systems",
   ];
   const portalDesignRoutes = [
     "live-classes", "class-details", "classroom", "recordings", "parent-dashboard",
     "parent-report", "plan-subscription", "checkout", "invoices", "family-planner",
     "family-records", "academic-year", "timetable-attendance", "parent-monitoring",
-    "family-rewards", "family-insights",
+    "family-rewards", "family-insights", "notifications", "support", "tutor-dashboard",
+    "tutor-roster", "tutor-scheduling", "marking-queue", "rubric-workspace",
+    "educator-studio", "assignments-hub", "tutor-management",
+    "curriculum-catalog", "content-ingestion", "content-approval", "question-bank",
+    "question-editor", "assessment-blueprint", "academy-overview", "enrollment-admin",
+    "tutor-assignments", "finance-reconciliation", "refund-admin", "access-admin",
+    "safety-review", "ai-monitoring", "audit-integrations", "academic-studio",
+    "assessment-studio", "gamification-admin", "analytics-overview", "platform-controls",
+    "interoperability-hub", "school-admin-settings", "platform-architecture",
+    "development-roadmap", "homeschool-admin", "screen-index",
   ];
   return `
-    <div class="app-shell ${cosmeticClass} ${["family-setup", "account-profile"].includes(activeRoute) ? "identity-design-shell" : ""} ${studentDesignRoutes.includes(activeRoute) ? "student-design-shell" : ""} ${portalDesignRoutes.includes(activeRoute) ? "portal-design-shell" : ""}">
+    <div class="app-shell ${cosmeticClass} ${["family-setup", "account-profile", "family-onboarding", "educator-profile", "educator-pending", "educator-applications"].includes(activeRoute) ? "identity-design-shell" : ""} ${studentDesignRoutes.includes(activeRoute) ? "student-design-shell" : ""} ${portalDesignRoutes.includes(activeRoute) || activeRoute.startsWith("home-") ? "portal-design-shell" : ""}">
       <div class="sidebar-backdrop" data-action="close-menu"></div>
       <aside class="sidebar" id="sidebar" aria-label="Main navigation">
         <a class="brand" href="#dashboard" aria-label="EduPilot Academy home">
@@ -3484,6 +3497,7 @@ function renderEducatorVerificationStep(form, applicationId, application) {
   form.dataset.form = "educator-verify";
   form.innerHTML = `<h2>Verify your email</h2>
     <p class="auth-subtitle">Enter the 6-digit code sent to ${escapeHtml(application.email)}.</p>
+    ${application.delivery?.status === "failed" ? '<p class="field-hint" role="alert">We could not deliver the verification email. Check the server email settings, then wait 30 seconds and use Resend email code.</p>' : ""}
     ${application.existing ? `<p class="field-hint">${escapeHtml(application.message)}</p>` : ""}
     <p class="field-hint">During local development, the code appears in the terminal running the EduPilot server. Production requires configured email delivery.</p>
     <label>Email OTP<input name="emailCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
@@ -7364,15 +7378,15 @@ async function renderEducatorApplicationsPage() {
           <p><strong>Registration ID:</strong> ${escapeHtml(application.teacher_registration_id)}</p><p><strong>Qualification:</strong> ${escapeHtml(application.qualification)}</p>
           <p><strong>Institution:</strong> ${escapeHtml(application.institution)}</p><p><strong>Subject:</strong> ${escapeHtml(application.subject_specialization)}</p>
           <p><strong>Experience:</strong> ${escapeHtml(application.experience_years)} years</p><p><strong>Applied:</strong> ${new Date(application.created_at).toLocaleString()}</p>
-          <a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/educator-id-document">Review educator ID · ${escapeHtml(application.educator_id_document_name || "document unavailable")}</a>
-          <a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/document">Review qualification · ${escapeHtml(application.qualification_document_name)}</a>
-          <a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/identity-document">Review national ID · ${escapeHtml(application.identity_document_name || "document unavailable")}</a>
+          ${application.educator_id_document_name ? `<a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/educator-id-document">Review educator ID · ${escapeHtml(application.educator_id_document_name)}</a>` : ""}
+          ${application.qualification_document_name ? `<a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/document">Review qualification · ${escapeHtml(application.qualification_document_name)}</a>` : ""}
+          ${application.identity_document_name ? `<a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/identity-document">Review national ID · ${escapeHtml(application.identity_document_name)}</a>` : ""}
           ${application.profile_photo_name ? `<a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/profile-photo">Review profile image · ${escapeHtml(application.profile_photo_name)}</a>` : ""}
           ${application.background_check_document_name ? `<a class="secondary-button" href="/api/educator-applications/${encodeURIComponent(application.id)}/background-check-document">Review background check · ${escapeHtml(application.background_check_document_name)}</a>` : ""}
         </div>
         <details class="educator-review-details"><summary>Professional profile, identity and payout details</summary>
           <section><h4>Profile and teaching</h4><div class="educator-application-details">
-            <p><strong>Display name:</strong> ${detail(profile.displayName)}</p><p><strong>Professional title:</strong> ${detail(profile.professionalTitle)}</p>
+            <p><strong>Contact phone:</strong> ${detail(profile.contactPhone)}</p><p><strong>Display name:</strong> ${detail(profile.displayName)}</p><p><strong>Professional title:</strong> ${detail(profile.professionalTitle)}</p>
             <p><strong>Bio:</strong> ${detail(profile.bio)}</p><p><strong>Location / timezone:</strong> ${detail(profile.city)} · ${detail(profile.timezone)}</p>
             <p><strong>Previous roles:</strong> ${detail(profile.previousRoles)}</p><p><strong>Previous institutions:</strong> ${detail(profile.previousInstitutions)}</p>
             <p><strong>Certifications:</strong> ${detail(profile.certifications)}</p><p><strong>Certificate expiry:</strong> ${detail(profile.certificateExpiry)}</p>
@@ -7434,62 +7448,62 @@ function renderEducatorOnboardingPage() {
   const applicationId = account?.educator_application_id;
   const content = status === "profile_incomplete"
     ? `<section class="panel educator-onboarding-panel">${cardHeader("Complete your educator profile")}
-        <p>Complete your professional profile, identity check, and payout details. Your documents and payment information are visible only to authorized tenant/system admins for verification and payment processing. Dashboard operations stay locked until an administrator approves your application.</p>
+        <p>All profile fields, documents, and payout details are optional. Submit whichever information or files you want administrators to review. Dashboard operations stay locked until an administrator approves your application.</p>
         <form class="mock-form educator-profile-form" data-form="educator-profile" data-application-id="${escapeHtml(applicationId || "")}" enctype="multipart/form-data">
           <fieldset class="educator-profile-section"><legend>Profile and contact</legend><div class="mock-fields">
-            <label class="mock-field"><span>Phone number (international format)</span><input type="tel" name="phone" placeholder="+923001234567" pattern="\\+[1-9][0-9]{7,14}" autocomplete="tel" required></label>
+            <label class="mock-field"><span>Phone number (international format, optional)</span><input type="tel" name="phone" placeholder="+923001234567" pattern="\\+[1-9][0-9]{7,14}" autocomplete="tel"></label>
             <label class="mock-field"><span>Profile image (optional)</span><input name="profilePhoto" type="file" accept=".jpg,.jpeg,.png,image/jpeg,image/png"><small>JPG or PNG; maximum 10 MB.</small></label>
-            <label class="mock-field"><span>Display name</span><input name="displayName" maxlength="100" required></label>
-            <label class="mock-field"><span>Professional title</span><input name="professionalTitle" maxlength="120" placeholder="e.g. Mathematics Teacher" required></label>
-            <label class="mock-field"><span>City / region</span><input name="city" maxlength="120" required></label>
-            <label class="mock-field"><span>Timezone</span><input name="timezone" maxlength="80" placeholder="e.g. Asia/Karachi" required></label>
-            <label class="mock-field"><span>Professional bio / teaching philosophy</span><textarea name="bio" rows="4" maxlength="1500" required></textarea></label>
+            <label class="mock-field"><span>Display name</span><input name="displayName" maxlength="100"></label>
+            <label class="mock-field"><span>Professional title</span><input name="professionalTitle" maxlength="120" placeholder="e.g. Mathematics Teacher"></label>
+            <label class="mock-field"><span>City / region</span><input name="city" maxlength="120"></label>
+            <label class="mock-field"><span>Timezone</span><input name="timezone" maxlength="80" placeholder="e.g. Asia/Karachi"></label>
+            <label class="mock-field"><span>Professional bio / teaching philosophy</span><textarea name="bio" rows="4" maxlength="1500"></textarea></label>
           </div></fieldset>
           <fieldset class="educator-profile-section"><legend>Qualifications and teaching experience</legend><div class="mock-fields">
-            <label class="mock-field"><span>Educator registration ID</span><input name="registrationId" maxlength="64" required></label>
-            <label class="mock-field"><span>Highest relevant qualification</span><input name="qualification" maxlength="120" placeholder="e.g. B.Ed, M.Ed, subject degree" required></label>
-            <label class="mock-field"><span>Institution or awarding body</span><input name="institution" maxlength="160" required></label>
-            <label class="mock-field"><span>Teaching subject / specialization</span><input name="subject" maxlength="120" required></label>
-            <label class="mock-field"><span>Years of teaching experience</span><input name="experienceYears" type="number" min="0" max="60" step="1" required></label>
+            <label class="mock-field"><span>Educator registration ID</span><input name="registrationId" maxlength="64"></label>
+            <label class="mock-field"><span>Highest relevant qualification</span><input name="qualification" maxlength="120" placeholder="e.g. B.Ed, M.Ed, subject degree"></label>
+            <label class="mock-field"><span>Institution or awarding body</span><input name="institution" maxlength="160"></label>
+            <label class="mock-field"><span>Teaching subject / specialization</span><input name="subject" maxlength="120"></label>
+            <label class="mock-field"><span>Years of teaching experience</span><input name="experienceYears" type="number" min="0" max="60" step="1"></label>
             <label class="mock-field"><span>Previous roles / teaching experience</span><textarea name="previousRoles" rows="3" maxlength="2000"></textarea></label>
             <label class="mock-field"><span>Previous schools / institutions</span><textarea name="previousInstitutions" rows="3" maxlength="2000"></textarea></label>
             <label class="mock-field"><span>Certifications and licenses</span><textarea name="certifications" rows="3" maxlength="2000"></textarea></label>
             <label class="mock-field"><span>Relevant certificate expiry date (optional)</span><input name="certificateExpiry" type="date"></label>
-            <label class="mock-field"><span>Subjects / grade levels taught</span><input name="gradeLevels" maxlength="300" placeholder="e.g. Mathematics, Grades 6-10" required></label>
+            <label class="mock-field"><span>Subjects / grade levels taught</span><input name="gradeLevels" maxlength="300" placeholder="e.g. Mathematics, Grades 6-10"></label>
             <label class="mock-field"><span>Curriculum / board experience</span><textarea name="curriculumExperience" rows="3" maxlength="1200"></textarea></label>
-            <label class="mock-field"><span>Teaching languages</span><input name="teachingLanguages" maxlength="500" placeholder="e.g. English, Urdu" required></label>
+            <label class="mock-field"><span>Teaching languages</span><input name="teachingLanguages" maxlength="500" placeholder="e.g. English, Urdu"></label>
             <label class="mock-field"><span>Awards / publications (optional)</span><textarea name="awardsPublications" rows="3" maxlength="1500"></textarea></label>
             <label class="mock-field"><span>Portfolio URL (optional, HTTPS)</span><input name="portfolioUrl" type="url" maxlength="500" placeholder="https://"></label>
           </div></fieldset>
           <fieldset class="educator-profile-section"><legend>Teaching preferences</legend><div class="mock-fields">
-            <label class="mock-field"><span>Teaching mode</span><select name="teachingMode" required><option value="">Choose mode</option><option value="online">Online</option><option value="in_person">In person</option><option value="both">Both</option></select></label>
-            <label class="mock-field"><span>Availability / working hours</span><textarea name="availability" rows="3" maxlength="1200" placeholder="Include days and times in your timezone" required></textarea></label>
+            <label class="mock-field"><span>Teaching mode</span><select name="teachingMode"><option value="">Choose mode</option><option value="online">Online</option><option value="in_person">In person</option><option value="both">Both</option></select></label>
+            <label class="mock-field"><span>Availability / working hours</span><textarea name="availability" rows="3" maxlength="1200" placeholder="Include days and times in your timezone"></textarea></label>
             <label class="mock-field"><span>Preferred maximum class size (optional)</span><input name="classSizePreference" type="number" min="1" max="100" step="1"></label>
             <label class="mock-field"><span>Optional hourly rate</span><input name="hourlyRate" type="number" min="0" max="100000" step="0.01"></label>
-            <label class="mock-field"><span>Rate currency</span><select name="rateCurrency" required><option>PKR</option><option>USD</option><option>GBP</option><option>EUR</option><option>AED</option><option>CAD</option><option>AUD</option></select></label>
+            <label class="mock-field"><span>Rate currency</span><select name="rateCurrency"><option value="">Choose currency</option><option>PKR</option><option>USD</option><option>GBP</option><option>EUR</option><option>AED</option><option>CAD</option><option>AUD</option></select></label>
             <label class="mock-field"><span>Professional references (optional)</span><textarea name="references" rows="3" maxlength="2000" placeholder="Names and work contact details; get their permission first."></textarea></label>
           </div>
           <label class="mock-check educator-confirmation"><input type="checkbox" name="referencesConsent" value="true"><span>I have permission to share the reference contact details entered above.</span></label></fieldset>
           <fieldset class="educator-profile-section"><legend>Identity verification</legend><div class="mock-fields">
-            <label class="mock-field"><span>National ID / NIC number</span><input name="nationalId" maxlength="32" autocomplete="off" required></label>
-            <label class="mock-field"><span>Educator ID / registration document</span><input name="educatorIdDocument" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" required><small>PDF, JPG, or PNG; maximum 10 MB.</small></label>
-            <label class="mock-field"><span>Qualification document</span><input name="qualificationDocument" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" required><small>PDF, JPG, or PNG; maximum 10 MB.</small></label>
-            <label class="mock-field"><span>National ID document</span><input name="identityDocument" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" required><small>PDF, JPG, or PNG; maximum 10 MB.</small></label>
+            <label class="mock-field"><span>National ID / NIC number</span><input name="nationalId" maxlength="32" autocomplete="off"></label>
+            <label class="mock-field"><span>Educator ID / registration document (optional)</span><input name="educatorIdDocument" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"><small>PDF, JPG, or PNG; maximum 10 MB.</small></label>
+            <label class="mock-field"><span>Qualification document (optional)</span><input name="qualificationDocument" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"><small>PDF, JPG, or PNG; maximum 10 MB.</small></label>
+            <label class="mock-field"><span>National ID document (optional)</span><input name="identityDocument" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"><small>PDF, JPG, or PNG; maximum 10 MB.</small></label>
             <label class="mock-field"><span>Background-check document (optional)</span><input name="backgroundCheckDocument" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"><small>Only provide if applicable; PDF, JPG, or PNG, maximum 10 MB.</small></label>
           </div></fieldset>
           <fieldset class="educator-profile-section"><legend>Bank / payout details</legend><p class="field-hint">Authorized admins can view these details to verify and process educator payments. National ID and payout details are encrypted in storage.</p><div class="mock-fields">
-            <label class="mock-field"><span>Account holder name</span><input name="accountHolderName" maxlength="120" autocomplete="name" required></label>
-            <label class="mock-field"><span>Bank name</span><input name="bankName" maxlength="120" required></label>
-            <label class="mock-field"><span>Bank country</span><input name="bankCountry" maxlength="80" required></label>
-            <label class="mock-field"><span>IBAN or account number</span><input name="payoutAccount" maxlength="64" autocomplete="off" required></label>
+            <label class="mock-field"><span>Account holder name</span><input name="accountHolderName" maxlength="120" autocomplete="name"></label>
+            <label class="mock-field"><span>Bank name</span><input name="bankName" maxlength="120"></label>
+            <label class="mock-field"><span>Bank country</span><input name="bankCountry" maxlength="80"></label>
+            <label class="mock-field"><span>IBAN or account number</span><input name="payoutAccount" maxlength="64" autocomplete="off"></label>
             <label class="mock-field"><span>Routing / local bank code (if applicable)</span><input name="routingCode" maxlength="40" autocomplete="off"></label>
             <label class="mock-field"><span>SWIFT / BIC (if applicable)</span><input name="swiftBic" maxlength="11" autocomplete="off"></label>
-            <label class="mock-field"><span>Payout currency</span><select name="payoutCurrency" required><option>PKR</option><option>USD</option><option>GBP</option><option>EUR</option><option>AED</option><option>CAD</option><option>AUD</option></select></label>
+            <label class="mock-field"><span>Payout currency</span><select name="payoutCurrency"><option value="">Choose currency</option><option>PKR</option><option>USD</option><option>GBP</option><option>EUR</option><option>AED</option><option>CAD</option><option>AUD</option></select></label>
           </div></fieldset>
-          <label class="mock-check educator-confirmation"><input type="checkbox" name="payoutConsent" value="true" required><span>I authorize EduPilot and its authorized administrators to view and use these details for manual educator payouts.</span></label>
-          <label class="mock-check educator-confirmation"><input type="checkbox" name="detailsConfirmed" value="true" required><span>I confirm that the information and documents above are accurate and belong to me.</span></label>
-          <p class="demo-disclaimer">Documents are stored for administrator review and are not independently validated or antivirus-scanned. Bank and identity data are restricted to authorized admins; do not use this local app with real financial details unless the device and database are secured.</p>
-          <p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Submit profile for phone verification</button>
+          <label class="mock-check educator-confirmation"><input type="checkbox" name="payoutConsent" value="true"><span>I authorize EduPilot and its authorized administrators to view and use these details for manual educator payouts.</span></label>
+          <label class="mock-check educator-confirmation"><input type="checkbox" name="detailsConfirmed" value="true"><span>I confirm that the information and documents above are accurate and belong to me.</span></label>
+          <p class="demo-disclaimer">Documents are submitted for administrator review and are not independently verified. Bank and identity data are restricted to authorized admins; do not use this local app with real financial details unless the device and database are secured.</p>
+          <p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Submit for administrator review</button>
         </form></section>`
     : status === "pending_phone_verification"
       ? `<section class="panel educator-onboarding-panel">${cardHeader("Verify your phone number")}
@@ -10789,7 +10803,7 @@ document.addEventListener("submit", async (event) => {
     const button = form.querySelector('button[type="submit"]');
     const feedback = form.querySelector(".mock-feedback");
     if (button) button.disabled = true;
-    if (feedback) feedback.textContent = "Saving your profile and sending a phone verification code…";
+    if (feedback) feedback.textContent = "Submitting your profile for administrator review…";
     try {
       const result = await edupilotApi.request(
         `/api/auth/educator-applications/${encodeURIComponent(form.dataset.applicationId)}/profile`,
@@ -10798,7 +10812,6 @@ document.addEventListener("submit", async (event) => {
       const user = currentApiUser();
       edupilotApi.setSession({
         ...user,
-        masked_phone: result.maskedPhone,
         educator_approval_status: result.status,
         educator_application_status: result.status,
       });

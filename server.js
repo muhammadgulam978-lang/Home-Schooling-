@@ -3682,7 +3682,7 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
   { name: "qualificationDocument", maxCount: 1 },
   { name: "identityDocument", maxCount: 1 },
   { name: "backgroundCheckDocument", maxCount: 1 },
-]), scanUploadedFiles, async (req, res) => {
+]), async (req, res) => {
   const applicationId = String(req.params.applicationId || "");
   const filesByName = req.files || {};
   const profilePhoto = filesByName.profilePhoto?.[0];
@@ -3734,53 +3734,49 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
   const swiftBic = String(req.body.swiftBic || "").trim().toUpperCase();
   const payoutCurrency = String(req.body.payoutCurrency || "").trim().toUpperCase();
   const payoutConsent = req.body.payoutConsent === "true";
-  const textFieldsAreValid = displayName.length > 0 && displayName.length <= 100
-    && professionalTitle.length > 0 && professionalTitle.length <= 120
-    && bio.length > 0 && bio.length <= 1500
-    && city.length > 0 && city.length <= 120
-    && timezone.length > 0 && timezone.length <= 80
+  const textFieldsAreValid = displayName.length <= 100
+    && professionalTitle.length <= 120
+    && bio.length <= 1500
+    && city.length <= 120
+    && timezone.length <= 80
     && certifications.length <= 2000 && previousRoles.length <= 2000
-    && previousInstitutions.length <= 2000 && teachingLanguages.length > 0 && teachingLanguages.length <= 500
-    && gradeLevels.length > 0 && gradeLevels.length <= 300
+    && previousInstitutions.length <= 2000 && teachingLanguages.length <= 500
+    && gradeLevels.length <= 300
     && curriculumExperience.length <= 1200
-    && ["online", "in_person", "both"].includes(teachingMode)
-    && availability.length > 0 && availability.length <= 1200
+    && (!teachingMode || ["online", "in_person", "both"].includes(teachingMode))
+    && availability.length <= 1200
     && (!classSizeInput || (Number.isInteger(classSizePreference) && classSizePreference >= 1 && classSizePreference <= 100))
     && (!hourlyRateInput || (Number.isFinite(hourlyRate) && hourlyRate >= 0 && hourlyRate <= 100000))
-    && /^[A-Z]{3}$/.test(rateCurrency)
+    && (!rateCurrency || /^[A-Z]{3}$/.test(rateCurrency))
     && awardsPublications.length <= 1500
     && (!portfolioUrl || (() => {
       try { return new URL(portfolioUrl).protocol === "https:"; } catch { return false; }
     })())
     && (!certificateExpiry || /^\d{4}-\d{2}-\d{2}$/.test(certificateExpiry));
-  const sensitiveFieldsAreValid = /^[A-Za-z0-9 -]{5,32}$/.test(nationalId)
-    && references.length <= 2000 && (!references || referencesConsent)
-    && accountHolderName.length > 0 && accountHolderName.length <= 120
-    && bankName.length > 0 && bankName.length <= 120
-    && bankCountry.length > 0 && bankCountry.length <= 80
-    && payoutAccount.length >= 5 && payoutAccount.length <= 64
-    && payoutConsent
+  const sensitiveFieldsAreValid = (!nationalId || /^[A-Za-z0-9 -]{5,32}$/.test(nationalId))
+    && references.length <= 2000
+    && accountHolderName.length <= 120
+    && bankName.length <= 120
+    && bankCountry.length <= 80
+    && (!payoutAccount || (payoutAccount.length >= 5 && payoutAccount.length <= 64))
     && routingCode.length <= 40 && /^[A-Z0-9 -]*$/.test(routingCode)
     && swiftBic.length <= 11 && /^[A-Z0-9]*$/.test(swiftBic)
-    && /^[A-Z]{3}$/.test(payoutCurrency);
-  if (!isUuid(applicationId) || !/^\+[1-9]\d{7,14}$/.test(phone)
-      || !/^[A-Z0-9][A-Z0-9./_-]{2,63}$/.test(registrationId)
-      || !qualification || qualification.length > 120
-      || !institution || institution.length > 160
-      || !subject || subject.length > 120
-      || !experienceYearsInput || !Number.isInteger(experienceYears) || experienceYears < 0 || experienceYears > 60
-      || !textFieldsAreValid || !sensitiveFieldsAreValid
-      || req.body.detailsConfirmed !== "true") {
-    return invalid(400, "Complete the required educator, identity, and payout details, and confirm they are accurate.");
-  }
-  if (!educatorIdDocument || !qualificationDocument || !identityDocument) {
-    return invalid(400, "Upload the educator registration, qualification, and national identity documents.");
+    && (!payoutCurrency || /^[A-Z]{3}$/.test(payoutCurrency));
+  if (!isUuid(applicationId)
+      || (phone && !/^\+[1-9]\d{7,14}$/.test(phone))
+      || (registrationId && !/^[A-Z0-9][A-Z0-9./_-]{2,63}$/.test(registrationId))
+      || qualification.length > 120
+      || institution.length > 160
+      || subject.length > 120
+      || (experienceYearsInput && (!Number.isInteger(experienceYears) || experienceYears < 0 || experienceYears > 60))
+      || !textFieldsAreValid || !sensitiveFieldsAreValid) {
+    return invalid(400, "Check the format or length of the optional profile details.");
   }
   let documentsAreValid;
   try {
-    documentsAreValid = isAcceptedEducatorDocument(educatorIdDocument)
-      && isAcceptedEducatorDocument(qualificationDocument)
-      && isAcceptedEducatorDocument(identityDocument)
+    documentsAreValid = (!educatorIdDocument || isAcceptedEducatorDocument(educatorIdDocument))
+      && (!qualificationDocument || isAcceptedEducatorDocument(qualificationDocument))
+      && (!identityDocument || isAcceptedEducatorDocument(identityDocument))
       && (!backgroundCheckDocument || isAcceptedEducatorDocument(backgroundCheckDocument))
       && (!profilePhoto || (
         ["image/jpeg", "image/png"].includes(profilePhoto.mimetype)
@@ -3792,7 +3788,7 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     throw error;
   }
   if (!documentsAreValid) {
-    return invalid(400, "Both documents must be valid PDF, JPG, or PNG files.");
+    return invalid(400, "Uploaded documents must be valid PDF, JPG, or PNG files.");
   }
   let ownedApplication;
   try {
@@ -3805,24 +3801,25 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     throw error;
   }
   if (!ownedApplication.rowCount) return invalid(409, "This application is no longer waiting for profile details.");
-  let duplicates;
-  try {
-    duplicates = await pool.query(
-      `SELECT 1 FROM users WHERE phone_e164=$1 AND id<>$2
-       UNION ALL SELECT 1 FROM educator_applications
-         WHERE upper(teacher_registration_id)=upper($3) AND user_id<>$2
-       LIMIT 1`,
-      [phone, req.user.id, registrationId],
-    );
-  } catch (error) {
-    for (const file of files) fs.rmSync(file.path, { force: true });
-    throw error;
+  if (phone || registrationId) {
+    let duplicates;
+    try {
+      duplicates = await pool.query(
+        `SELECT 1 FROM users WHERE $1 <> '' AND phone_e164=$1 AND id<>$3
+         UNION ALL SELECT 1 FROM educator_applications
+           WHERE $2 <> '' AND upper(teacher_registration_id)=upper($2) AND user_id<>$3
+         LIMIT 1`,
+        [phone, registrationId, req.user.id],
+      );
+    } catch (error) {
+      for (const file of files) fs.rmSync(file.path, { force: true });
+      throw error;
+    }
+    if (duplicates.rowCount) return invalid(409, "That phone number or educator registration ID is already in use.");
   }
-  if (duplicates.rowCount) return invalid(409, "That phone number or educator registration ID is already in use.");
 
-  const phoneCode = createEducatorOtp();
   const professionalProfile = {
-    displayName, professionalTitle, bio, city, timezone, certifications, previousRoles,
+    contactPhone: phone, displayName, professionalTitle, bio, city, timezone, certifications, previousRoles,
     previousInstitutions, teachingLanguages, gradeLevels, curriculumExperience,
     teachingMode, availability, classSizePreference, hourlyRate, rateCurrency,
     awardsPublications, portfolioUrl, certificateExpiry, referencesConsent, payoutConsent,
@@ -3840,6 +3837,7 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
   });
   const client = await pool.connect();
   let application;
+  const staffNotifications = [];
   try {
     await client.query("BEGIN");
     const pending = await client.query(
@@ -3853,18 +3851,14 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     const saveUpload = async (file) => {
       if (!file) return null;
       const result = await client.query(
-        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-        [req.user.id, req.user.tenant_id, file.originalname, file.filename, file.mimetype, file.size, file.scanStatus],
+        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+        [req.user.id, req.user.tenant_id, file.originalname, file.filename, file.mimetype, file.size],
       );
       return result.rows[0].id;
     };
     const profilePhotoUploadId = await saveUpload(profilePhoto);
-    const identityUpload = await client.query(
-      `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-      [req.user.id, req.user.tenant_id, educatorIdDocument.originalname, educatorIdDocument.filename, educatorIdDocument.mimetype, educatorIdDocument.size, educatorIdDocument.scanStatus],
-    );
+    const educatorIdUploadId = await saveUpload(educatorIdDocument);
     const qualificationUploadId = await saveUpload(qualificationDocument);
     const nationalIdUploadId = await saveUpload(identityDocument);
     const backgroundCheckUploadId = await saveUpload(backgroundCheckDocument);
@@ -3873,25 +3867,31 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
          subject_specialization=$4,experience_years=$5,profile_photo_upload_id=$6,educator_id_upload_id=$7,
          qualification_upload_id=$8,identity_document_upload_id=$9,background_check_upload_id=$10,
          professional_profile=$11::jsonb,sensitive_details_encrypted=$12,
-         profile_submitted_at=NOW(),profile_confirmed_at=NOW(),status='pending_phone_verification',updated_at=NOW()
-       WHERE id=$13 AND user_id=$14
+         profile_submitted_at=NOW(),profile_confirmed_at=CASE WHEN $13::boolean THEN NOW() ELSE NULL END,
+         status='pending_review',updated_at=NOW()
+       WHERE id=$14 AND user_id=$15
        RETURNING id,tenant_id`,
-      [registrationId, qualification, institution, subject, experienceYears, profilePhotoUploadId,
-        identityUpload.rows[0].id, qualificationUploadId, nationalIdUploadId, backgroundCheckUploadId,
-        JSON.stringify(professionalProfile), encryptedSensitiveDetails, applicationId, req.user.id],
+      [registrationId || null, qualification || null, institution || null, subject || null,
+        experienceYearsInput ? experienceYears : null, profilePhotoUploadId, educatorIdUploadId,
+        qualificationUploadId, nationalIdUploadId, backgroundCheckUploadId,
+        JSON.stringify(professionalProfile), encryptedSensitiveDetails,
+        req.body.detailsConfirmed === "true", applicationId, req.user.id],
     );
     await client.query(
-      "UPDATE users SET phone_e164=$1,educator_approval_status='pending_phone_verification' WHERE id=$2",
-      [phone, req.user.id],
+      "UPDATE users SET educator_approval_status='pending_review' WHERE id=$1",
+      [req.user.id],
     );
-    await client.query(
-      `INSERT INTO educator_verification_codes(application_id,channel,code_hash,expires_at)
-       VALUES ($1,'phone',$2,NOW()+INTERVAL '10 minutes')
-       ON CONFLICT (application_id,channel) DO UPDATE SET code_hash=EXCLUDED.code_hash,
-         expires_at=EXCLUDED.expires_at,verified_at=NULL,attempts=0,resend_count=0,
-         resend_window_started_at=NOW(),sent_at=NOW()`,
-      [applicationId, hashEducatorOtp(applicationId, "phone", phoneCode)],
+    const staff = await client.query(
+      "SELECT id FROM users WHERE role='system' OR (tenant_id=$1 AND role='admin')",
+      [req.user.tenant_id],
     );
+    for (const member of staff.rows) {
+      const notification = await client.query(
+        "INSERT INTO notifications(user_id,title,body) VALUES ($1,$2,$3) RETURNING *",
+        [member.id, "Educator profile needs review", `${req.user.name} submitted a ${req.user.role} application · #${applicationId}`],
+      );
+      staffNotifications.push({ userId: member.id, notification: notification.rows[0] });
+    }
     application = savedApplication.rows[0];
     await client.query("COMMIT");
   } catch (error) {
@@ -3903,19 +3903,16 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     client.release();
   }
   await audit(req, "educator.profile.submit", "educator_application", applicationId);
-  let delivery;
-  try {
-    delivery = await deliverEducatorOtp({ id: applicationId, email: req.user.email, phone_e164: phone }, "phone", phoneCode);
-  } catch (error) {
-    console.error(`[educator-verification] phone delivery failed for application ${applicationId}: ${error.message}`);
-    delivery = { status: "failed" };
+  for (const item of staffNotifications) {
+    broadcast({ type: "notification", userId: item.userId, notification: item.notification });
   }
+  broadcast({ type: "educator-application-created", tenantId: application.tenant_id });
+  broadcast({ type: "educator-application-created", systemAdminsOnly: true });
+  broadcast({ type: "educator-profile-submitted", userId: req.user.id, status: "pending_review" });
   res.status(201).json({
     applicationId,
-    status: "pending_phone_verification",
-    maskedPhone: `${phone.slice(0, 4)}${"*".repeat(Math.max(0, phone.length - 7))}${phone.slice(-3)}`,
-    message: "Profile saved. Verify your phone number to send the application for administrator review.",
-    delivery,
+    status: "pending_review",
+    message: "Your profile and selected documents have been submitted for administrator review.",
   });
 });
 
@@ -4093,7 +4090,7 @@ app.get("/api/educator-applications", authenticate, requireRole("admin", "system
        background.original_name AS background_check_document_name
      FROM educator_applications e
      JOIN users u ON u.id=e.user_id
-     JOIN uploads f ON f.id=e.qualification_upload_id
+     LEFT JOIN uploads f ON f.id=e.qualification_upload_id
      LEFT JOIN uploads idf ON idf.id=e.educator_id_upload_id
      LEFT JOIN uploads photo ON photo.id=e.profile_photo_upload_id
      LEFT JOIN uploads nic ON nic.id=e.identity_document_upload_id
@@ -4259,7 +4256,7 @@ async function downloadEducatorDocument(req, res, next, uploadColumn) {
   const result = await pool.query(
     `SELECT f.stored_name,f.original_name
      FROM educator_applications e JOIN uploads f ON f.id=e.${uploadColumn}
-     WHERE e.id=$1 AND f.scan_status='clean' AND ($2::boolean=true OR e.tenant_id=$3)`,
+     WHERE e.id=$1 AND ($2::boolean=true OR e.tenant_id=$3)`,
     [req.params.applicationId, isSystem, req.user.tenant_id],
   );
   if (!result.rowCount) return res.status(404).json({ error: "Educator document not found." });
