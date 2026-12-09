@@ -197,8 +197,6 @@ let liveIceServers = [];
 let livePeerConnections = new Map();
 let pendingLiveIceCandidates = new Map();
 let liveRemoteMediaStreams = new Map();
-let liveClassRecording = null;
-let pendingLiveRecordingAudioContext = null;
 let liveRecordingsCache = [];
 let liveClassResources = { notes: "", document: "", paint: { strokes: [] }, whiteboard: { strokes: [] } };
 let liveResourceSaveTimers = new Map();
@@ -668,22 +666,22 @@ const navigation = [
 
 const workspaceScreenAreas = {
   "Student learning": ["Student learning", "Assessment", "Live learning", "Shared communication", "Identity"],
-  "Parent portal": ["Parent portal", "Live learning", "Shared communication", "Identity"],
+  "Parent portal": ["Parent portal"],
   "Home School learner": [],
   "Tutor portal": ["Tutor portal", "Live learning", "Shared communication", "Identity"],
   "Content operations": ["Content operations", "Shared communication", "Identity", "Academy operations"],
-  "Academy operations": ["Academy operations", "System operations", "Shared communication", "Identity"],
+  "Academy operations": ["Academy operations"],
   "Finance operations": ["Finance operations", "Shared communication", "Identity"],
   "System operations": ["System operations", "Academy operations", "Shared communication", "Identity"],
 };
 
 const workspaceExtraRoutes = {
   "Student learning": ["assignments-hub", "exams-reports", "family-rewards", "development-library", "ai-learning-center", "learning-intelligence", "recommendation-center", "tutor-agent-hub", "assessment-intelligence", "experiential-studio", "learning-systems", "analytics-studio", "family-insights", "competition-center"],
-  "Parent portal": ["courses", "course-detail", "results", "progress", "checkout", "family-planner", "family-records", "academic-year", "learning-materials", "timetable-attendance", "assignments-hub", "exams-reports", "parent-monitoring", "family-rewards", "development-library", "tutor-management", "ai-learning-center", "learning-intelligence", "recommendation-center", "family-insights", "learning-systems", "analytics-studio", "competition-center"],
+  "Parent portal": [],
   "Tutor portal": ["educator-studio", "assessment-studio", "family-records", "academic-year", "learning-materials", "timetable-attendance", "assignments-hub", "exams-reports", "tutor-management", "learning-intelligence", "recommendation-center", "tutor-agent-hub", "assessment-intelligence", "experiential-studio", "analytics-studio"],
   "Content operations": ["assessment-blueprint", "academic-studio", "assessment-studio", "academic-year", "learning-materials", "assignments-hub", "exams-reports", "tutor-management", "assessment-intelligence"],
-  "Academy operations": ["content-ingestion", "academic-studio", "assessment-studio", "gamification-admin", "analytics-overview", "academic-year", "assignments-hub", "exams-reports", "tutor-management", "assessment-intelligence", "competition-center", "analytics-studio"],
-  "Finance operations": ["invoices"],
+  "Academy operations": ["content-ingestion", "academic-studio", "assessment-studio", "gamification-admin", "analytics-overview", "academic-year", "assignments-hub", "exams-reports", "tutor-management", "assessment-intelligence", "competition-center", "analytics-studio", "interoperability-hub"],
+  "Finance operations": ["invoices", "analytics-overview"],
   "System operations": ["platform-controls", "interoperability-hub", "analytics-overview", "school-admin-settings", "platform-architecture", "development-roadmap", "analytics-studio", "competition-center", "homeschool-admin"],
 };
 
@@ -738,7 +736,7 @@ const screenCatalog = [
   ["A37", "Tutor portal", "Marking review queue", "marking-queue", "Teacher, tutor and assigned assessor"],
   ["A38", "Tutor portal", "Rubric marking workspace", "rubric-workspace", "Teacher, tutor and assigned assessor"],
   ["A39", "Content operations", "Curriculum and objective catalog", "curriculum-catalog", "Subject expert"],
-  ["A40", "Content operations", "Content upload and ingestion", "content-ingestion", "Subject expert and academy admin"],
+  ["A40", "Content operations", "Content review queue", "content-ingestion", "Subject expert and academy admin"],
   ["A41", "Content operations", "Content approval workspace", "content-approval", "Subject expert"],
   ["A42", "Content operations", "Question bank", "question-bank", "Subject expert"],
   ["A43", "Content operations", "Question editor and approval", "question-editor", "Subject expert"],
@@ -840,8 +838,8 @@ function writeHomeschoolState(state) {
 const homeOperationsDefaults = {
   activeProfileId: "learner-ayaan",
   profiles: [
-    { id: "learner-ayaan", name: "Ayaan Siddiqui", ageBand: "11–14", grade: "Grade 9", curriculum: "Sindh Board", guardianName: "Demo parent", relationship: "Parent / guardian · sample", emergencyName: "Demo emergency contact", emergencyPhone: "Not a real number", preferences: "Step by step", document: "No document added", permissions: { tutor: true, reports: true } },
-    { id: "learner-mina", name: "Mina Siddiqui", ageBand: "8–10", grade: "Grade 5", curriculum: "Custom sample pathway", guardianName: "Demo parent", relationship: "Parent / guardian · sample", emergencyName: "Demo emergency contact", emergencyPhone: "Not a real number", preferences: "Read and practise", document: "No document added", permissions: { tutor: false, reports: true } },
+    { id: "learner-ayaan", name: "Ayaan Siddiqui", ageBand: "11–14", grade: "Grade 9", curriculum: "Sindh Board", guardianName: "Demo parent", relationship: "Parent / guardian · sample", emergencyName: "Demo emergency contact", emergencyPhone: "Not a real number", preferences: "Step by step", permissions: { tutor: true, reports: true } },
+    { id: "learner-mina", name: "Mina Siddiqui", ageBand: "8–10", grade: "Grade 5", curriculum: "Custom sample pathway", guardianName: "Demo parent", relationship: "Parent / guardian · sample", emergencyName: "Demo emergency contact", emergencyPhone: "Not a real number", preferences: "Read and practise", permissions: { tutor: false, reports: true } },
   ],
   academicPlans: {},
   materials: [],
@@ -955,12 +953,7 @@ function homeOperationsAudit(state, action, summary, values = {}) {
 }
 
 function homeOperationsFormValues(form) {
-  return Object.fromEntries([...new FormData(form).entries()].map(([key, value]) => [
-    key,
-    typeof File !== "undefined" && value instanceof File
-      ? value.name ? `${value.name} · ${value.size} bytes · metadata only` : ""
-      : value,
-  ]));
+  return Object.fromEntries(new FormData(form).entries());
 }
 
 function renderHomeOperationsRecord(title, detail, status, action = "") {
@@ -1416,7 +1409,6 @@ function getLivePeerConnection(peer) {
   });
   connection.addEventListener("track", (event) => {
     if (event.streams[0]) liveRemoteMediaStreams.set(Number(peer.id), event.streams[0]);
-    if (event.streams[0] && liveClassRecording) liveClassRecording.addAudioStream(event.streams[0]);
     ensureLivePeerVideo(peer);
     const video = document.querySelector(`[data-live-peer-video="${Number(peer.id)}"]`);
     if (video && event.streams[0]) video.srcObject = event.streams[0];
@@ -1463,214 +1455,6 @@ async function handleLiveSignal(message) {
   }
 }
 
-function updateLiveRecordingStatus(message) {
-  const status = document.querySelector("#live-recording-status");
-  if (status) status.textContent = message;
-  const isRecording = Boolean(liveClassRecording);
-  const isPending = message.startsWith("Waiting for every joined") || message.startsWith("All participants consented");
-  const startButton = document.querySelector('[data-action="request-live-recording"]');
-  const stopButton = document.querySelector('[data-action="stop-live-recording"]');
-  if (startButton) startButton.hidden = isRecording || isPending;
-  if (stopButton) stopButton.hidden = !isRecording;
-}
-
-function chooseLiveRecordingMimeType() {
-  const candidates = ["video/webm;codecs=vp8,opus", "video/webm", "video/mp4"];
-  return candidates.find((mimeType) => MediaRecorder.isTypeSupported(mimeType)) || "";
-}
-
-function createLiveRecordingStream(audioContext) {
-  const canvas = document.createElement("canvas");
-  canvas.width = 1280;
-  canvas.height = 720;
-  const context = canvas.getContext("2d");
-  if (!context || !canvas.captureStream) throw new Error("This browser cannot capture the classroom video layout.");
-  const canvasStream = canvas.captureStream(20);
-  let lastFrameAt = 0;
-  const audioOutput = audioContext.createMediaStreamDestination();
-  const connectedStreams = new WeakSet();
-  const addAudioStream = (stream) => {
-    if (!stream || connectedStreams.has(stream) || !stream.getAudioTracks().length) return;
-    connectedStreams.add(stream);
-    audioContext.createMediaStreamSource(stream).connect(audioOutput);
-  };
-  [localMediaStream, ...liveRemoteMediaStreams.values()].forEach(addAudioStream);
-  const recordingStream = new MediaStream([
-    ...canvasStream.getVideoTracks(),
-    ...audioOutput.stream.getAudioTracks(),
-  ]);
-  const drawFrame = () => {
-    if (!liveClassRecording || liveClassRecording.canvas !== canvas) return;
-    const now = performance.now();
-    if (now - lastFrameAt < 50) {
-      liveClassRecording.frameHandle = requestAnimationFrame(drawFrame);
-      return;
-    }
-    lastFrameAt = now;
-    const videos = [...document.querySelectorAll("#live-video-grid video")];
-    const columns = Math.max(1, Math.ceil(Math.sqrt(videos.length)));
-    const rows = Math.max(1, Math.ceil(videos.length / columns));
-    const tileWidth = canvas.width / columns;
-    const tileHeight = canvas.height / rows;
-    context.fillStyle = "#101820";
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    videos.forEach((video, index) => {
-      const x = (index % columns) * tileWidth;
-      const y = Math.floor(index / columns) * tileHeight;
-      if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-        const sourceWidth = video.videoWidth;
-        const sourceHeight = video.videoHeight;
-        if (sourceWidth && sourceHeight) {
-          const scale = Math.min(tileWidth / sourceWidth, tileHeight / sourceHeight);
-          const width = sourceWidth * scale;
-          const height = sourceHeight * scale;
-          context.drawImage(video, x + (tileWidth - width) / 2, y + (tileHeight - height) / 2, width, height);
-        }
-      }
-      const tile = video.closest(".live-peer-tile");
-      const label = tile?.querySelector("span")?.textContent || (video.id === "live-local-video" ? "Teacher" : "Participant");
-      context.fillStyle = "rgba(0,0,0,0.65)";
-      context.fillRect(x, y + tileHeight - 36, tileWidth, 36);
-      context.fillStyle = "#ffffff";
-      context.font = "20px sans-serif";
-      context.fillText(label.slice(0, 80), x + 12, y + tileHeight - 12);
-    });
-    liveClassRecording.frameHandle = requestAnimationFrame(drawFrame);
-  };
-  return { stream: recordingStream, canvasStream, canvas, drawFrame, addAudioStream };
-}
-
-async function beginLiveClassRecording(recordingId) {
-  if (liveClassRecording?.id === recordingId) return;
-  if (!joinedLiveClassId || currentApiUser()?.role === "parent") {
-    throw new Error("Join the live class as a teacher before recording.");
-  }
-  const mimeType = chooseLiveRecordingMimeType();
-  if (!mimeType) throw new Error("This browser does not support WebM or MP4 recording.");
-  const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
-  if (!AudioContextConstructor) throw new Error("This browser cannot mix classroom audio for recording.");
-  const audioContext = pendingLiveRecordingAudioContext || new AudioContextConstructor();
-  pendingLiveRecordingAudioContext = null;
-  let media;
-  let recording;
-  try {
-    await audioContext.resume();
-    media = createLiveRecordingStream(audioContext);
-    const recorder = new MediaRecorder(media.stream, {
-      mimeType,
-      videoBitsPerSecond: 1000000,
-      audioBitsPerSecond: 96000,
-    });
-    recording = {
-      id: recordingId,
-      classId: joinedLiveClassId,
-      mimeType,
-      recorder,
-      audioContext,
-      ...media,
-      uploadQueue: Promise.resolve(),
-      uploadError: null,
-      ending: false,
-    };
-    liveClassRecording = recording;
-    recording.drawFrame();
-    recorder.addEventListener("dataavailable", (event) => {
-      if (!event.data.size) return;
-      recording.uploadQueue = recording.uploadQueue.then(async () => {
-        if (recording.uploadError) throw recording.uploadError;
-        await edupilotApi.request(
-          `/api/live/classes/${encodeURIComponent(recording.classId)}/recordings/${encodeURIComponent(recording.id)}/chunks`,
-          { method: "POST", headers: { "Content-Type": event.data.type || recording.mimeType }, body: event.data },
-        );
-      }).catch((error) => {
-        recording.uploadError = error;
-        console.error("Unable to upload a lecture recording chunk.", error);
-        updateLiveRecordingStatus(`Upload failed: ${error.message}`);
-        if (recorder.state !== "inactive") recorder.stop();
-      });
-    });
-    recorder.addEventListener("error", (event) => {
-      recording.uploadError = event.error || new Error("The browser recording failed.");
-      updateLiveRecordingStatus(`Recording error: ${recording.uploadError.message}`);
-      if (recorder.state !== "inactive") recorder.stop();
-    });
-    recorder.start(5000);
-    updateLiveRecordingStatus("RECORDING · participants can see the indicator");
-  } catch (error) {
-    if (recording && liveClassRecording === recording) liveClassRecording = null;
-    if (recording) cancelAnimationFrame(recording.frameHandle);
-    if (media) {
-      for (const track of media.stream.getTracks()) track.stop();
-      for (const track of media.canvasStream.getTracks()) track.stop();
-    }
-    await audioContext.close().catch((closeError) => console.error("Unable to close recording audio context.", closeError));
-    throw error;
-  }
-}
-
-async function requestLiveClassRecording(classId) {
-  if (!joinedLiveClassId || joinedLiveClassId !== classId) throw new Error("Join this live class before requesting a recording.");
-  if (liveClassRecording) throw new Error("A recording is already active.");
-  if (!window.MediaRecorder || !chooseLiveRecordingMimeType()) {
-    throw new Error("This browser does not support WebM or MP4 recording.");
-  }
-  if (pendingLiveRecordingAudioContext) await pendingLiveRecordingAudioContext.close();
-  const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
-  if (!AudioContextConstructor) throw new Error("This browser cannot mix classroom audio for recording.");
-  pendingLiveRecordingAudioContext = new AudioContextConstructor();
-  try {
-    await pendingLiveRecordingAudioContext.resume();
-    const result = await edupilotApi.request(
-      `/api/live/classes/${encodeURIComponent(classId)}/recordings`,
-      { method: "POST", body: JSON.stringify({}) },
-    );
-    updateLiveRecordingStatus(result.recording.status === "recording"
-      ? "Recording is starting..."
-      : "Waiting for every joined participant to consent...");
-  } catch (error) {
-    await pendingLiveRecordingAudioContext.close().catch((closeError) => console.error("Unable to close recording audio context.", closeError));
-    pendingLiveRecordingAudioContext = null;
-    throw error;
-  }
-}
-
-async function stopLiveClassRecording() {
-  const recording = liveClassRecording;
-  if (!recording || recording.ending) return;
-  recording.ending = true;
-  try {
-    if (recording.recorder.state !== "inactive") {
-      await new Promise((resolve) => {
-        recording.recorder.addEventListener("stop", resolve, { once: true });
-        recording.recorder.stop();
-      });
-    }
-    await recording.uploadQueue;
-    const result = await edupilotApi.request(
-      `/api/live/classes/${encodeURIComponent(recording.classId)}/recordings/${encodeURIComponent(recording.id)}/finish`,
-      {
-        method: "POST",
-        body: JSON.stringify({ interrupted: Boolean(recording.uploadError) }),
-      },
-    );
-    updateLiveRecordingStatus(result.recording.status === "ready" ? "Recording saved" : "Partial recording saved");
-    await refreshLiveRecordings().catch((error) => console.error("Unable to refresh lecture recordings.", error));
-  } catch (error) {
-    console.error("Unable to finalize the lecture recording.", error);
-    updateLiveRecordingStatus(`Recording could not be finalized: ${error.message}`);
-    showDemoToast(`Recording could not be finalized: ${error.message}`);
-  } finally {
-    cancelAnimationFrame(recording.frameHandle);
-    for (const track of recording.stream.getTracks()) track.stop();
-    for (const track of recording.canvasStream.getTracks()) track.stop();
-    await recording.audioContext.close().catch((error) => console.error("Unable to close recording audio context.", error));
-    if (liveClassRecording === recording) {
-      liveClassRecording = null;
-      updateLiveRecordingStatus(document.querySelector("#live-recording-status")?.textContent || "Recording stopped.");
-    }
-  }
-}
-
 async function handleLiveRealtimeMessage(message) {
   if (message.type === "live-class-error") {
     if (!message.classId || message.classId === joinedLiveClassId) showDemoToast(message.message || "Live class connection failed.");
@@ -1679,56 +1463,6 @@ async function handleLiveRealtimeMessage(message) {
   }
   if (message.type === "live-class-operation") {
     applyLiveClassOperation(message);
-    return;
-  }
-  if (message.type === "live-class-recording-consent-request") {
-    if (message.classId !== joinedLiveClassId) return;
-    if (Number(message.requestedBy) === Number(currentApiUserId())) {
-      updateLiveRecordingStatus("Waiting for every joined participant to consent...");
-      return;
-    }
-    const consent = window.confirm("The teacher requests permission to record this class. If you consent, the recording will be stored privately and made available to invited class members and their linked parents. Do you consent?");
-    realtimeSocket?.send(JSON.stringify({
-      type: "live-class-recording-consent",
-      classId: message.classId,
-      recordingId: message.recordingId,
-      consent,
-    }));
-    updateLiveRecordingStatus(consent ? "Consent sent; waiting for others..." : "You declined; no recording will be made.");
-    return;
-  }
-  if (message.type === "live-class-recording-approved") {
-    if (message.classId !== joinedLiveClassId) return;
-    updateLiveRecordingStatus("All participants consented; recording is starting...");
-    const liveClass = liveClassesCache.find((item) => item.id === message.classId);
-    if (["teacher", "tutor"].includes(currentApiUser()?.role) && liveClass?.is_teacher) {
-      try {
-        await beginLiveClassRecording(message.recordingId);
-      } catch (error) {
-        console.error("Unable to start lecture recording.", error);
-        showDemoToast(`Recording could not start: ${error.message}`);
-        updateLiveRecordingStatus(`Recording could not start: ${error.message}`);
-        await edupilotApi.request(
-          `/api/live/classes/${encodeURIComponent(message.classId)}/recordings/${encodeURIComponent(message.recordingId)}/finish`,
-          { method: "POST", body: JSON.stringify({ interrupted: true }) },
-        ).catch((finishError) => console.error("Unable to close the failed recording.", finishError));
-      }
-    }
-    return;
-  }
-  if (message.type === "live-class-recording-denied") {
-    if (message.classId === joinedLiveClassId) {
-      updateLiveRecordingStatus(message.message || "Recording cancelled because consent was not unanimous.");
-      pendingLiveRecordingAudioContext?.close().catch((error) => console.error("Unable to close recording audio context.", error));
-      pendingLiveRecordingAudioContext = null;
-    }
-    return;
-  }
-  if (message.type === "live-class-recording-finished") {
-    if (message.classId === joinedLiveClassId) {
-      updateLiveRecordingStatus(message.status === "interrupted" ? "Recording interrupted; partial file saved." : "Recording saved.");
-      void refreshLiveRecordings().catch((error) => console.error("Unable to refresh lecture recordings.", error));
-    }
     return;
   }
   if (message.classId !== joinedLiveClassId) return;
@@ -1828,11 +1562,6 @@ async function joinLiveClassRoom(classId) {
 async function leaveLiveClassRoom() {
   const classId = joinedLiveClassId;
   if (!classId) return;
-  if (liveClassRecording) await stopLiveClassRecording();
-  if (pendingLiveRecordingAudioContext) {
-    await pendingLiveRecordingAudioContext.close().catch((error) => console.error("Unable to close recording audio context.", error));
-    pendingLiveRecordingAudioContext = null;
-  }
   window.clearInterval(liveHeartbeatTimer);
   if (realtimeSocket?.readyState === WebSocket.OPEN) {
     realtimeSocket.send(JSON.stringify({ type: "live-class-leave", classId }));
@@ -2340,7 +2069,7 @@ async function renderSignedInStudentLeaderboard() {
       <section class="panel leaderboard-panel">${cardHeader("Learning community", '<span class="subtle-label">OPT-IN LEARNERS ONLY</span>')}
         <p class="leaderboard-intro">Ranks use XP only—not grades, course scores, or assessment results.</p>
         <div class="leaderboard-list">${rows || '<p class="empty-state">No learners have opted in to the global leaderboard yet.</p>'}</div>
-        <p class="demo-disclaimer">Only the chosen display name, consented profile photo, XP and rank are shown. DOB, certificates, email and academic profile remain private.</p>
+        <p class="demo-disclaimer">Only the chosen display name, XP and rank are shown. Previously stored photos, DOB, certificates, email and academic profile remain private.</p>
       </section>`;
     app.innerHTML = renderShell(content, title, subtitle);
   } catch (error) {
@@ -2451,8 +2180,7 @@ async function renderOperationsAnalyticsPage(route = "analytics-overview") {
         [data.practiceMinutes, "Recorded practice minutes"],
         [data.examCount, "Recorded assessment attempts"],
         [data.schoolworkSubmissions, "Schoolwork submissions"],
-        [data.uploadedFiles, "Stored file records"],
-        [data.malwareScannedFiles, "Files with clean scan"],
+        [data.storedFiles, "Previously stored files"],
         [data.enrolledLearners, "Learners with active enrollments"],
         [data.activeLearningCourses, "Courses with active enrollments"],
         [data.completedCourseLessons, "Completed course lessons"],
@@ -2483,20 +2211,20 @@ async function renderOperationsAnalyticsPage(route = "analytics-overview") {
 
 function renderPlatformArchitecturePage() {
   const domains = [
-    ["Browser application and API", "Node.js 22 · Express · static browser UI · authenticated account and tenant APIs", "Compose service"],
-    ["EduPilot database", "PostgreSQL 16 · account, learning, billing, operation, and audit records", "Compose service"],
+    ["Browser application and API", "Node.js 22 · Express · static browser UI · authenticated account and tenant APIs", "Application"],
+    ["EduPilot database", "PostgreSQL 16 · account, learning, billing, operation, and audit records", "Provision separately"],
     ["Home School administration", "Super Admin workspace with its own homeschool_service PostgreSQL database", "Integrated app"],
-    ["Upload malware scanning", "ClamAV clamd INSTREAM protocol; uploads fail closed if scanning is unavailable", "Compose service"],
+    ["User file submissions", "New file submissions are disabled; previously stored files remain access-controlled", "Disabled"],
     ["Encrypted database backups", "pg_dump custom archives · AES-256-GCM · 30-day local retention · CLI restore", "Operator workflow"],
   ];
   const stack = [
     ["Runtime", "Node.js 22 and Express 5"],
-    ["Database", "PostgreSQL 16 with separate EduPilot and Home School databases"],
-    ["File safety", "ClamAV 1.4 container; no upload is accepted without a clean response"],
+    ["Database", "Separately provisioned PostgreSQL with EduPilot and Home School databases"],
+    ["File submissions", "New profile-photo, document, curriculum, content, and attachment uploads are disabled"],
     ["Backup format", "PostgreSQL custom dump encrypted using AES-256-GCM"],
-    ["Local orchestration", "Docker Compose with persistent database, key, upload, recording, and backup storage"],
+    ["Deployment", "No Docker or Compose configuration is included in this repository"],
   ];
-  return `<div class="sample-banner">${icon("shield")}<span>This is the local Docker Compose deployment actually supplied by the repository. It is not a public or production deployment; configure production TLS, secrets, access controls, monitoring, and recovery separately.</span></div><section class="panel">${cardHeader("Running local topology", '<span class="subtle-label">DOCKER COMPOSE · LOCAL ONLY</span>')}<div class="spec-record-list">${domains.map(([title, detail, status]) => renderHomeOperationsRecord(title, detail, status)).join("")}</div><p class="report-copy">Start the stack with <code>docker compose up --build</code>. PostgreSQL creates separate EduPilot and Home School databases; Super Admin manages Home School records inside the main app. The ClamAV service is internal to the Compose network. Local encrypted backups are written to <code>private-backups/</code>.</p></section><section class="panel">${cardHeader("Implemented local stack")}<div class="spec-record-list">${stack.map(([title, detail]) => renderHomeOperationsRecord(title, detail, "Included in Compose")).join("")}</div></section><div class="adaptive-profile-grid"><section class="panel">${cardHeader("Operational controls and limits")}<div class="spec-record-list">${renderHomeOperationsRecord("Upload scanning", "All Multer upload endpoints use ClamAV; a clean scan is required before storage or use.", "Fail closed")}${renderHomeOperationsRecord("Database backups", "Both configured PostgreSQL databases are encrypted, retained for 30 days, and verified before CLI restore.", "Local operator only")}${renderHomeOperationsRecord("Authorization", "Application APIs enforce roles and account/tenant filters; PostgreSQL row-level security and independent tenant-isolation certification are not configured.", "Application enforced")}</div></section><section class="panel">${cardHeader("Not included in this local deployment")}<div class="spec-record-list">${renderHomeOperationsRecord("Public hosting and TLS", "No public domain, certificate issuance, edge proxy, or secret manager is provisioned.", "Not deployed")}${renderHomeOperationsRecord("Redis, vector search, and worker queues", "The earlier proposed services are not part of this Compose stack.", "Not deployed")}${renderHomeOperationsRecord("Monitoring and alerting", "No external telemetry, incident response, or managed-service SLA is configured.", "Not deployed")}</div></section></div>`;
+  return `<div class="sample-banner">${icon("shield")}<span>This architecture preview describes application components, not a provisioned deployment. Configure production TLS, secrets, access controls, monitoring, database services, and backups separately.</span></div><section class="panel">${cardHeader("Application components", '<span class="subtle-label">DEPLOYMENT INDEPENDENT</span>')}<div class="spec-record-list">${domains.map(([title, detail, status]) => renderHomeOperationsRecord(title, detail, status)).join("")}</div></section><section class="panel">${cardHeader("Operational requirements")}<div class="spec-record-list">${stack.map(([title, detail]) => renderHomeOperationsRecord(title, detail, "Must be provisioned")).join("")}</div></section><div class="adaptive-profile-grid"><section class="panel">${cardHeader("Operational controls and limits")}<div class="spec-record-list">${renderHomeOperationsRecord("User file submissions", "New file submissions are disabled; previously stored files remain available through existing access checks.", "Disabled")}${renderHomeOperationsRecord("Database backups", "Both configured PostgreSQL databases are encrypted, retained for 30 days, and verified before CLI restore.", "Local operator only")}${renderHomeOperationsRecord("Authorization", "Application APIs enforce roles and account/tenant filters; PostgreSQL row-level security and independent tenant-isolation certification are not configured.", "Application enforced")}</div></section><section class="panel">${cardHeader("Deployment responsibilities")}<div class="spec-record-list">${renderHomeOperationsRecord("Public hosting and TLS", "Configure a public domain, certificate issuance, edge proxy, and secret manager separately.", "Not provisioned")}${renderHomeOperationsRecord("Monitoring and alerting", "External telemetry, incident response, and managed-service SLAs are not included.", "Not provisioned")}</div></section></div>`;
 }
 
 function renderDevelopmentRoadmapPage() {
@@ -2847,7 +2575,7 @@ function renderTutorAgentHub() {
     `Prompt: ${item.prompt} · Response: ${item.response} · ${item.createdAt}`,
     "Scripted response · demo",
   )).join("");
-  return `<div class="sample-banner">${icon("shield")}<span>Specialist assistant workflows use local response templates only. Attachments are filename metadata; audio, speech, images, handwriting, model reasoning, and translation are never analyzed or sent.</span></div><section class="panel">${cardHeader("Specialized education agents · 12 roles")}<div class="adaptive-profile-grid">${agents.map(([name,detail]) => `<article class="student-challenge-card"><span class="tag tag-blue">SCRIPTED ROLE</span><h3>${escapeHtml(name)}</h3><p>${escapeHtml(detail)}</p></article>`).join("")}</div></section><div class="adaptive-profile-grid"><section class="panel">${cardHeader("Start an assistant session")}<form class="mock-form" data-form="advanced-tutor"><div class="mock-fields"><label class="mock-field"><span>Assistant</span><select name="agent">${agents.map(([name]) => `<option>${escapeHtml(name)}</option>`).join("")}</select></label><label class="mock-field"><span>Subject</span><select name="subject">${["Mathematics", "Science", "English", "Coding", "Creative project", "Parent support"].map((item) => `<option>${item}</option>`).join("")}</select></label><label class="mock-field"><span>Explanation style</span><select name="style">${["Step by step", "Hint first", "Worked example", "Short summary", "Ask a follow-up"].map((item) => `<option>${item}</option>`).join("")}</select></label><label class="mock-field"><span>Fictional learning prompt</span><textarea name="prompt" rows="3" maxlength="500" required></textarea></label><label class="mock-field"><span>Attachment metadata only</span><input name="attachment" type="file" accept="image/*,audio/*,.png,.jpg,.jpeg,.wav,.mp3"></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Show scripted assistant response</button></div></form></section><section class="panel">${cardHeader("Multimodal and safety controls")}<div class="spec-record-list">${["Voice conversation · not connected","Speech-to-text / text-to-speech · not connected","Image question solving · not connected","Handwriting recognition · not connected","Interactive whiteboard · not connected","Multilingual explanation · preference only","Follow-up context · session preview"].map((item) => renderHomeOperationsRecord(item, "Capability preview; no media is processed.", "Not connected")).join("")}</div><label class="mock-check"><input type="checkbox" checked disabled><span>Age-appropriate content reminder (visual safeguard only)</span></label><label class="mock-check"><input type="checkbox" checked disabled><span>Parent controls and human handoff reminder</span></label><a class="secondary-button" href="#support">Open human support route ${icon("arrow")}</a></section></div><section class="panel">${cardHeader("Session history")}<div class="spec-record-list">${sessions || '<p class="empty-state">No assistant preview sessions recorded.</p>'}</div></section>`;
+  return `<div class="sample-banner">${icon("shield")}<span>Specialist assistant workflows use local response templates only. Audio, speech, images, handwriting, model reasoning, and translation are never analyzed or sent.</span></div><section class="panel">${cardHeader("Specialized education agents · 12 roles")}<div class="adaptive-profile-grid">${agents.map(([name,detail]) => `<article class="student-challenge-card"><span class="tag tag-blue">SCRIPTED ROLE</span><h3>${escapeHtml(name)}</h3><p>${escapeHtml(detail)}</p></article>`).join("")}</div></section><div class="adaptive-profile-grid"><section class="panel">${cardHeader("Start an assistant session")}<form class="mock-form" data-form="advanced-tutor"><div class="mock-fields"><label class="mock-field"><span>Assistant</span><select name="agent">${agents.map(([name]) => `<option>${escapeHtml(name)}</option>`).join("")}</select></label><label class="mock-field"><span>Subject</span><select name="subject">${["Mathematics", "Science", "English", "Coding", "Creative project", "Parent support"].map((item) => `<option>${item}</option>`).join("")}</select></label><label class="mock-field"><span>Explanation style</span><select name="style">${["Step by step", "Hint first", "Worked example", "Short summary", "Ask a follow-up"].map((item) => `<option>${item}</option>`).join("")}</select></label><label class="mock-field"><span>Fictional learning prompt</span><textarea name="prompt" rows="3" maxlength="500" required></textarea></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Show scripted assistant response</button></div></form></section><section class="panel">${cardHeader("Multimodal and safety controls")}<div class="spec-record-list">${["Voice conversation · not connected","Speech-to-text / text-to-speech · not connected","Image question solving · not connected","Handwriting recognition · not connected","Interactive whiteboard · not connected","Multilingual explanation · preference only","Follow-up context · session preview"].map((item) => renderHomeOperationsRecord(item, "Capability preview; no media is processed.", "Not connected")).join("")}</div><label class="mock-check"><input type="checkbox" checked disabled><span>Age-appropriate content reminder (visual safeguard only)</span></label><label class="mock-check"><input type="checkbox" checked disabled><span>Parent controls and human handoff reminder</span></label><a class="secondary-button" href="#support">Open human support route ${icon("arrow")}</a></section></div><section class="panel">${cardHeader("Session history")}<div class="spec-record-list">${sessions || '<p class="empty-state">No assistant preview sessions recorded.</p>'}</div></section>`;
 }
 
 function renderDemoFamilyLearningInsights() {
@@ -2938,7 +2666,7 @@ function renderExperientialStudio() {
   const advanced = readAdvancedFeatureState();
   const categories = ["STEM lab", "Robotics and electronics", "Coding lab", "Science experiment", "Creative studio", "Research project", "Entrepreneurship and finance", "Critical thinking", "Life skills"];
   const projects = advanced.projects.map((item) => `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(item.category)}</span><h3>${escapeHtml(item.title)}</h3></div><span class="status-chip ${demoStatusClass(item.status)}">${escapeHtml(item.status)}</span></div><p>${escapeHtml(item.goal)}</p><div class="spec-record-list">${renderHomeOperationsRecord("Skill evidence", item.skills, "Not verified")}${renderHomeOperationsRecord("Rubric", `${item.rubric} · mentor ${item.mentor}`, item.feedback ? `${item.reviewer}: ${item.feedback}` : "Waiting for review")}${renderHomeOperationsRecord("Evidence attachment", item.attachment || "No file metadata", "Local metadata only")}</div><form class="mock-form" data-form="advanced-project-feedback" data-project-id="${escapeHtml(item.id)}"><div class="mock-fields"><label class="mock-field"><span>Mentor feedback</span><textarea name="feedback" rows="2" maxlength="400" required>${escapeHtml(item.feedback || "")}</textarea></label><label class="mock-field"><span>Reviewer</span><input name="reviewer" maxlength="80" value="${escapeHtml(item.reviewer || "")}" placeholder="Parent or teacher" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Save mentor feedback</button><button class="button button-primary" type="button" data-action="recognize-project" data-project-id="${escapeHtml(item.id)}" ${item.status === "Skill recognized · demo" ? "disabled" : ""}>${item.status === "Skill recognized · demo" ? "Skill recognized" : "Adult review · recognize skill"}</button></div></form></article>`).join("");
-  return `<div class="sample-banner">${icon("shield")}<span>Project studio sample. Follow age-appropriate safety guidance; no physical experiment, code execution, robotics hardware, mentor contact, or file upload occurs here.</span></div><section class="panel">${cardHeader("Create an experiential learning project")}<form class="mock-form" data-form="advanced-project"><div class="mock-fields"><label class="mock-field"><span>Project type</span><select name="category">${categories.map((item) => `<option>${item}</option>`).join("")}</select></label><label class="mock-field"><span>Project title</span><input name="title" maxlength="100" required></label><label class="mock-field"><span>Learning goal</span><textarea name="goal" rows="2" maxlength="240" required></textarea></label><label class="mock-field"><span>Skills to demonstrate</span><input name="skills" maxlength="160" placeholder="e.g. planning, measurement, iteration" required></label><label class="mock-field"><span>Project rubric</span><select name="rubric">${["Planning · making · reflection", "Research · sources · presentation", "Reasoning · solution · explanation", "Creativity · iteration · communication", "Safety · observation · evidence"].map((item) => `<option>${item}</option>`).join("")}</select></label><label class="mock-field"><span>Mentor / reviewer label</span><input name="mentor" maxlength="80" placeholder="Parent or teacher · sample" required></label><label class="mock-field"><span>Evidence upload · filename only</span><input name="attachment" type="file" accept="image/*,.pdf,.txt"></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save project draft</button></div></form></section><section class="panel">${cardHeader(`Project portfolio · ${advanced.projects.length}`)}<div class="adaptive-profile-grid">${projects || '<p class="empty-state">Create a draft to start the sample project portfolio.</p>'}</div><p class="demo-disclaimer">Only an adult-review action awards demo skill points. It does not certify a competency; files remain on-device and are not attached to the record.</p></section><section class="panel">${cardHeader("Portfolio connections")}<div class="spec-record-actions"><a class="secondary-button" href="#home-projects">Home School activities ${icon("arrow")}</a><a class="secondary-button" href="#development-library">Development portfolio ${icon("arrow")}</a><a class="secondary-button" href="#learning-systems">Learning passport preview ${icon("arrow")}</a></div></section>`;
+  return `<div class="sample-banner">${icon("shield")}<span>Project studio sample. Follow age-appropriate safety guidance; no physical experiment, code execution, robotics hardware, mentor contact, or file upload occurs here.</span></div><section class="panel">${cardHeader("Create an experiential learning project")}<form class="mock-form" data-form="advanced-project"><div class="mock-fields"><label class="mock-field"><span>Project type</span><select name="category">${categories.map((item) => `<option>${item}</option>`).join("")}</select></label><label class="mock-field"><span>Project title</span><input name="title" maxlength="100" required></label><label class="mock-field"><span>Learning goal</span><textarea name="goal" rows="2" maxlength="240" required></textarea></label><label class="mock-field"><span>Skills to demonstrate</span><input name="skills" maxlength="160" placeholder="e.g. planning, measurement, iteration" required></label><label class="mock-field"><span>Project rubric</span><select name="rubric">${["Planning · making · reflection", "Research · sources · presentation", "Reasoning · solution · explanation", "Creativity · iteration · communication", "Safety · observation · evidence"].map((item) => `<option>${item}</option>`).join("")}</select></label><label class="mock-field"><span>Mentor / reviewer label</span><input name="mentor" maxlength="80" placeholder="Parent or teacher · sample" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save project draft</button></div></form></section><section class="panel">${cardHeader(`Project portfolio · ${advanced.projects.length}`)}<div class="adaptive-profile-grid">${projects || '<p class="empty-state">Create a draft to start the sample project portfolio.</p>'}</div><p class="demo-disclaimer">Only an adult-review action awards demo skill points. It does not certify a competency; no files are attached to the record.</p></section><section class="panel">${cardHeader("Portfolio connections")}<div class="spec-record-actions"><a class="secondary-button" href="#home-projects">Home School activities ${icon("arrow")}</a><a class="secondary-button" href="#development-library">Development portfolio ${icon("arrow")}</a><a class="secondary-button" href="#learning-systems">Learning passport preview ${icon("arrow")}</a></div></section>`;
 }
 
 function renderAdvancedAnalyticsStudio() {
@@ -3083,7 +2811,7 @@ function renderLiveLearningPage(route) {
     }).join("")
     : '<p class="empty-state">No live classes have been scheduled for this account yet.</p>';
   const createClassForm = teacher ? `<section class="panel">${cardHeader("Schedule a live class")}<form class="mock-form" data-form="live-class-create"><div class="mock-fields"><label class="mock-field"><span>Class title</span><input name="title" maxlength="120" required></label><label class="mock-field"><span>Subject</span><input name="subject" maxlength="80" required></label><label class="mock-field"><span>Start date and time</span><input name="scheduledAt" type="datetime-local" required></label><label class="mock-field"><span>Duration (minutes)</span><input name="durationMinutes" type="number" min="15" max="180" value="45" required></label><label class="mock-field"><span>Student emails (up to 5, comma-separated)</span><textarea name="studentEmails" rows="2" placeholder="Invite approved learner accounts"></textarea></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="button button-primary" type="submit">Schedule class</button></div></form></section>` : "";
-  const calendar = `<div class="sample-banner">${icon("video")}<span>${role === "parent" ? "View linked learners' class schedules, attendance, shared materials, and available recordings. Parents cannot join live rooms or view private learner resources." : "Teachers may request an optional recording; it starts only after every joined participant consents."}</span></div>${createClassForm}<section class="panel">${cardHeader(role === "parent" ? "Linked learner classes" : "Your live classes")}<div class="live-class-list">${classRows}</div></section>`;
+  const calendar = `<div class="sample-banner">${icon("video")}<span>${role === "parent" ? "View linked learners' class schedules, attendance, shared materials, and available recordings. Parents cannot join live rooms or view private learner resources." : "Existing lecture recordings remain available; creating new recordings is disabled."}</span></div>${createClassForm}<section class="panel">${cardHeader(role === "parent" ? "Linked learner classes" : "Your live classes")}<div class="live-class-list">${classRows}</div></section>`;
   const details = !selectedClass
     ? `<section class="panel">${cardHeader("Choose a class")}<div class="live-class-list">${classRows}</div></section>`
     : `<section class="panel live-workflow-panel">${cardHeader(escapeHtml(selectedClass.title), `<span class="subtle-label">${escapeHtml(selectedClass.status.toUpperCase())}</span>`)}<p class="live-workflow-description">${escapeHtml(selectedClass.subject)} · ${escapeHtml(selectedClass.teacher_name || "Your class teacher")} · ${new Date(selectedClass.scheduled_at).toLocaleString()}</p><div class="spec-record-actions">${teacher && selectedClass.is_teacher && selectedClass.status === "scheduled" ? `<button class="button button-primary" type="button" data-action="start-live-class" data-class-id="${escapeHtml(selectedClass.id)}">Start class</button>` : ""}${selectedClass.status === "live" && role !== "parent" ? `<button class="button button-primary" type="button" data-action="join-live-class" data-class-id="${escapeHtml(selectedClass.id)}">Join live classroom</button>` : selectedClass.status === "scheduled" ? '<span class="status-chip status-progress">Waiting for the teacher to start</span>' : selectedClass.status === "ended" ? '<span class="status-chip status-locked">This class has ended</span>' : ""}<a class="secondary-button" href="#recordings">View attendance &amp; recordings</a>${role === "parent" ? '<a class="secondary-button" href="#classroom">View shared materials</a>' : ""}</div></section>`;
@@ -3094,13 +2822,6 @@ function renderLiveLearningPage(route) {
     : !selectedClass
     ? `<section class="panel"><h2>Select a class first</h2><a class="button button-primary" href="#live-classes">Open your classes</a></section>`
     : `<section class="panel classroom-live-panel" id="live-classroom" data-class-id="${escapeHtml(selectedClass.id)}">${cardHeader(escapeHtml(selectedClass.title), `<span id="live-room-status" class="subtle-label">${joinedLiveClassId === selectedClass.id ? "CONNECTED" : escapeHtml(selectedClass.status.toUpperCase())}</span>`)}<div class="live-video-grid" id="live-video-grid"><video id="live-local-video" autoplay playsinline muted></video><div class="live-local-label">You</div></div><div class="classroom-controls live-media-controls"><button class="secondary-button" type="button" data-action="join-live-class" data-class-id="${escapeHtml(selectedClass.id)}" ${joinedLiveClassId === selectedClass.id ? "hidden" : ""}>Join and enable camera/mic</button><button class="secondary-button" type="button" data-action="toggle-live-camera" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Turn camera off</button><button class="secondary-button" type="button" data-action="toggle-live-microphone" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Mute microphone</button><button class="secondary-button" type="button" data-action="share-live-screen" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Share screen</button>${teacher && selectedClass.is_teacher && selectedClass.status === "live" ? `<button class="secondary-button" type="button" data-action="end-live-class" data-class-id="${escapeHtml(selectedClass.id)}">End class</button>` : ""}<button class="button button-primary" type="button" data-action="leave-live-class" ${joinedLiveClassId === selectedClass.id ? "" : "disabled"}>Leave class</button></div><div id="live-participants" class="live-participants" aria-live="polite"></div><nav class="live-tool-tabs" aria-label="Classroom tools"><button type="button" data-live-tool="notes">Notepad</button><button type="button" data-live-tool="document">Wordpad</button><button type="button" data-live-tool="paint">Paint</button><button type="button" data-live-tool="whiteboard">Digital whiteboard</button></nav><section class="live-tool-panel" data-live-panel="notes"><h3>Private class notes</h3><textarea data-live-resource="notes" data-live-scope="private" rows="8" maxlength="30000" placeholder="Only you can see these notes."></textarea><p class="inline-notice" data-live-save-status="notes">Autosaves privately to your account.</p></section><section class="live-tool-panel" data-live-panel="document" hidden><h3>Shared class document</h3><div class="live-document-toolbar"><button type="button" data-live-format="bold"><strong>B</strong></button><button type="button" data-live-format="italic"><em>I</em></button><button type="button" data-live-format="heading">Heading</button><button type="button" data-live-format="bullet">Bullet</button></div><textarea data-live-resource="document" data-live-scope="shared" rows="10" maxlength="30000" placeholder="Write a shared handout or class notes. Use the toolbar to format."></textarea><div id="live-document-preview" class="live-document-preview" aria-label="Formatted document preview"></div><p class="inline-notice" data-live-save-status="document">Shared with everyone in this class.</p></section><section class="live-tool-panel" data-live-panel="paint" hidden><h3>Paint · private sketch</h3><div class="live-canvas-controls"><label>Color <input type="color" data-live-color="paint" value="#1f5f9f"></label><button type="button" data-action="clear-live-canvas" data-canvas="paint">Clear</button></div><canvas class="live-drawing-canvas" data-live-canvas="paint" width="1000" height="500" aria-label="Private paint canvas"></canvas><p class="inline-notice" data-live-save-status="paint">Your sketch is private and autosaved.</p></section><section class="live-tool-panel" data-live-panel="whiteboard" hidden><h3>Shared digital whiteboard</h3><div class="live-canvas-controls"><label>Color <input type="color" data-live-color="whiteboard" value="#1f5f9f"></label><button type="button" data-action="clear-live-canvas" data-canvas="whiteboard">Clear shared board</button></div><canvas class="live-drawing-canvas" data-live-canvas="whiteboard" width="1000" height="500" aria-label="Shared classroom whiteboard"></canvas><p class="inline-notice" data-live-save-status="whiteboard">Drawings are shared live and saved with this class.</p></section><div class="spec-record-actions"><a class="secondary-button" href="#class-details">Class details</a><a class="text-link" href="#recordings">Attendance</a></div></section>`;
-  if (route === "classroom" && selectedClass && role !== "parent") {
-    const requestButton = teacher && selectedClass.is_teacher
-      ? `<button class="secondary-button" type="button" data-action="request-live-recording" data-class-id="${escapeHtml(selectedClass.id)}">Request lecture recording</button><button class="secondary-button" type="button" data-action="stop-live-recording" hidden>Stop and save recording</button>`
-      : "";
-    const recordingControls = `<div class="live-recording-controls">${requestButton}<p id="live-recording-status" class="inline-notice" aria-live="polite">No recording in progress.</p></div>`;
-    classroom = classroom.replace('<div id="live-participants"', `${recordingControls}<div id="live-participants"`);
-  }
   const recordingRows = liveRecordingsCache.length
     ? liveRecordingsCache.map((recording) => {
       const fileUrl = `/api/live/classes/${encodeURIComponent(activeLiveClassId)}/recordings/${encodeURIComponent(recording.id)}/file`;
@@ -3230,6 +2951,8 @@ const iconPaths = {
   mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5m-4 0h8"/>',
   lock: '<rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3"/>',
   message: '<path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8A8.5 8.5 0 0 1 8.7 4a8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8z"/>',
+  eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  eyeOff: '<path d="m3 3 18 18M10.6 10.6a2 2 0 0 0 2.8 2.8"/><path d="M9.9 5.2A10.8 10.8 0 0 1 12 5c6.4 0 10 7 10 7a15.7 15.7 0 0 1-3.1 3.8M6.2 6.2C3.5 8 2 12 2 12s3.6 7 10 7a10.7 10.7 0 0 0 4-.8"/>',
 };
 
 function icon(name, className = "") {
@@ -3238,30 +2961,31 @@ function icon(name, className = "") {
 
 function renderShell(content, title, subtitle = "Your learning space") {
   const activeRoute = window.location.hash.slice(1) || "dashboard";
-  const role = sessionStorage.getItem("edupilotRole");
   const account = currentApiUser();
+  const role = account?.role || sessionStorage.getItem("edupilotRole");
   const isTeacher = role === "teacher";
   const alternateEducatorRole = ["teacher", "tutor"].includes(role) && account?.secondary_role
     ? role === "teacher" ? "tutor" : "teacher"
     : null;
   const activeScreen = specScreenByRoute[activeRoute];
   const workspaceAreas = Object.keys(workspaceScreenAreas);
+  const roleWorkspace = account ? workspaceForRole(role) : null;
   const homeSchoolArea = activeRoute.startsWith("home-")
     ? activeRoute.startsWith("home-parent") || ["home-onboarding", "home-consents", "home-baseline", "home-ilp", "home-calendar", "home-portfolio", "home-reports", "home-mentor", "home-exams"].includes(activeRoute)
       ? "Parent portal"
       : "Home School learner"
     : null;
-  if (activeScreen?.area && workspaceAreas.includes(activeScreen.area)) {
+  if (!roleWorkspace && activeScreen?.area && workspaceAreas.includes(activeScreen.area)) {
     lastWorkspaceArea = activeScreen.area;
     sessionStorage.setItem("edupilotWorkspace", lastWorkspaceArea);
   }
-  let navArea = homeSchoolArea ?? activeScreen?.area ?? lastWorkspaceArea;
-  if (homeSchoolArea) {
+  let navArea = roleWorkspace ?? homeSchoolArea ?? activeScreen?.area ?? lastWorkspaceArea;
+  if (homeSchoolArea && !roleWorkspace) {
     lastWorkspaceArea = homeSchoolArea;
     sessionStorage.setItem("edupilotWorkspace", homeSchoolArea);
   }
-  if (!workspaceAreas.includes(navArea) || activeRoute === "screen-index") navArea = lastWorkspaceArea;
-  if (activeRoute === "family-setup") navArea = "Parent portal";
+  if (!workspaceAreas.includes(navArea) || activeRoute === "screen-index") navArea = roleWorkspace ?? lastWorkspaceArea;
+  if (activeRoute === "family-setup" && !roleWorkspace) navArea = "Parent portal";
   if (activeRoute === "homeschool-admin" && account?.role === "system") navArea = "System operations";
   const workspace = navArea.startsWith("Parent") ? "Parent & family workspace"
     : navArea === "Home School learner" ? "Home School · Learner"
@@ -3279,6 +3003,20 @@ function renderShell(content, title, subtitle = "Your learning space") {
     actorInitials,
   ];
   const roleNavigation = {
+    "Student learning": [
+      ["Overview", "grid", "dashboard"], ["Course catalog", "book", "courses"],
+      ["My courses", "book", "learner-catalog"], ["AI tutor", "sparkles", "tutor"],
+      ["Study plan", "calendar", "study-plan"], ["Assessments", "clipboard", "assessments"],
+      ["Live classes", "video", "live-classes"], ["Progress", "chart", "progress"],
+      ["Learning profile", "chart", "adaptive-profile"], ["Learning intelligence", "chart", "learning-intelligence"],
+      ["Recommendations", "sparkles", "recommendation-center"], ["Learning library", "book", "learning-experience-hub"],
+      ["AI assistant", "sparkles", "ai-assistant-lab"], ["Tutor agents", "sparkles", "tutor-agent-hub"],
+      ["Assessment engine", "clipboard", "assessment-intelligence"], ["Project studio", "book", "experiential-studio"],
+      ["Learning systems", "grid", "learning-systems"], ["Advanced analytics", "chart", "analytics-studio"],
+      ["Rewards & competitions", "sparkles", "competition-center"], ["Challenges", "clipboard", "challenges"],
+      ["Rewards", "sparkles", "rewards"], ["Leaderboard", "chart", "leaderboard"],
+      ["Support", "help", "support"],
+    ],
     "Home School learner": [
       ["My day", "grid", "home-today"], ["Today's lesson", "book", "home-lesson"],
       ["Projects & activities", "sparkles", "home-projects"], ["My portfolio", "file", "home-child-portfolio"],
@@ -3286,10 +3024,8 @@ function renderShell(content, title, subtitle = "Your learning space") {
     ],
     "Parent portal": [
       ["Parent & family overview", "grid", "parent-dashboard"], ["Child report", "chart", "parent-report"],
-      ["Live classes & materials", "video", "live-classes"], ["Class attendance", "clipboard", "recordings"],
       ["Child access", "users", "family-setup"], ["Plans", "credit", "plan-subscription"],
       ["Checkout", "credit", "checkout"], ["Invoices", "file", "invoices"],
-      ["Notifications", "bell", "notifications"], ["Support", "help", "support"],
       ["Home learning overview", "house", "home-parent-dashboard"], ["Home learner setup", "users", "home-onboarding"],
       ["Home consent & permissions", "shield", "home-consents"], ["Home baseline checks", "clipboard", "home-baseline"],
       ["Home learning plan", "calendar", "home-ilp"], ["Home weekly calendar", "calendar", "home-calendar"],
@@ -3311,7 +3047,6 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["Approvals", "check", "content-approval"], ["Question bank", "clipboard", "question-bank"],
       ["Question editor", "file", "question-editor"], ["Blueprints", "clipboard", "assessment-blueprint"],
       ["Assessment design", "clipboard", "assessment-studio"],
-      ["Finance operations", "credit", "finance-reconciliation"], ["System access", "lock", "access-admin"],
       ["Notifications", "bell", "notifications"],
     ],
     "Academy operations": [
@@ -3319,16 +3054,11 @@ function renderShell(content, title, subtitle = "Your learning space") {
       ["Account requests", "users", "educator-applications"],
       ["Course authoring", "book", "academic-studio"], ["Assessment design", "clipboard", "assessment-studio"],
       ["Tutor coverage", "calendar", "tutor-assignments"], ["Gamification", "sparkles", "gamification-admin"],
-      ["Learning analytics", "chart", "analytics-overview"], ["Access control", "lock", "access-admin"],
-      ["Safety review", "warning", "safety-review"], ["AI monitoring", "chart", "ai-monitoring"],
-      ["Audit & integrations", "settings", "audit-integrations"], ["Content review", "check", "content-approval"],
-      ["Finance operations", "credit", "finance-reconciliation"],
+      ["Learning analytics", "chart", "analytics-overview"],
     ],
     "Finance operations": [
-      ["Admin overview", "grid", "academy-overview"],
       ["Reconciliation", "credit", "finance-reconciliation"], ["Refunds", "refresh", "refund-admin"],
-      ["Invoices", "file", "invoices"], ["Plans", "credit", "plan-subscription"],
-      ["Content review", "check", "content-approval"], ["System access", "lock", "access-admin"],
+      ["Invoices", "file", "invoices"], ["Learning analytics", "chart", "analytics-overview"],
     ],
     "System operations": [
       ["Admin overview", "grid", "academy-overview"], ["Access control", "lock", "access-admin"],
@@ -3357,12 +3087,18 @@ function renderShell(content, title, subtitle = "Your learning space") {
       || (navArea === "Content operations" && audienceText.includes("subject expert"))
       || (navArea === "Academy operations" && audienceText.includes("academy admin"))
       || (navArea === "Finance operations" && audienceText.includes("finance admin"))
-      || (navArea === "System operations" && (audienceText.includes("system admin") || audienceText.includes("safety reviewer")))
+      || (navArea === "System operations" && (
+        audienceText.includes("system admin")
+        || audienceText.includes("safety reviewer")
+        || audienceText.includes("super admin")
+        || route === "development-roadmap"
+      ))
       || (navArea === "Student learning" && audienceText.includes("student"));
     if (!allowedAreas.has(area) && !allowedRoutes.has(route)) continue;
-    if (!audienceMatchesWorkspace && !allowedRoutes.has(route)) continue;
-    if (!groupedScreens.has(area)) groupedScreens.set(area, []);
-    groupedScreens.get(area).push({ id, label, route });
+    if (!audienceMatchesWorkspace) continue;
+      const navigationArea = ["Academy operations", "Finance operations"].includes(navArea) ? navArea : area;
+      if (!groupedScreens.has(navigationArea)) groupedScreens.set(navigationArea, []);
+      groupedScreens.get(navigationArea).push({ id, label, route });
   }
   const areaIcons = {
     "Identity": "settings",
@@ -3444,7 +3180,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
               ${icon(itemIcon)}<span>${label}</span>${route === "support" ? '<span class="nav-dot"></span>' : ""}
             </a>`).join("")}
           ${extraNavigation}
-          ${!primaryRoutes.has("leaderboard") ? `<a class="nav-link ${activeRoute === "leaderboard" ? "active" : ""}" href="#leaderboard" ${activeRoute === "leaderboard" ? 'aria-current="page"' : ""}>${icon("sparkles")}<span>XP leaderboard</span></a>` : ""}
+          ${navArea === "Student learning" && !primaryRoutes.has("leaderboard") ? `<a class="nav-link ${activeRoute === "leaderboard" ? "active" : ""}" href="#leaderboard" ${activeRoute === "leaderboard" ? 'aria-current="page"' : ""}>${icon("sparkles")}<span>XP leaderboard</span></a>` : ""}
         </nav>
         <div class="sidebar-bottom">
           ${sidebarPlanCard}
@@ -3458,7 +3194,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
           <div class="breadcrumb"><span>Academy</span><span class="breadcrumb-slash">/</span><strong>${activeTitle}</strong></div>
           <div class="topbar-actions">
             <label class="search-box">${icon("search")}<input type="search" placeholder="Search this portal..." aria-label="Search this portal"><kbd>⌘ K</kbd></label>
-            <a class="icon-button notification-button" href="#notifications" aria-label="Notifications">${icon("bell")}<span class="notification-dot"></span></a>
+            ${["admin", "parent"].includes(role) ? "" : `<a class="icon-button notification-button" href="#notifications" aria-label="Notifications">${icon("bell")}<span class="notification-dot"></span></a>`}
             <div class="topbar-divider"></div>
             <a class="profile-button" href="#account-profile" aria-label="Account settings">
               <span class="avatar avatar-student ${avatarCosmeticClass}">${actor[2]}</span><span class="profile-name">${actor[0]}</span>${icon("chevron", "profile-chevron")}
@@ -3480,7 +3216,7 @@ function renderEducatorVerificationStep(form, applicationId, application) {
   if (application.role) form.dataset.educatorRole = application.role;
   if (status !== "pending_verification") {
     const message = status === "profile_incomplete"
-      ? "Your email is verified. Sign in to complete your educator profile and upload the required documents."
+      ? "Your email is verified. Sign in to complete your educator profile. File uploads are disabled."
       : status === "pending_phone_verification"
         ? "Your educator profile is being completed. Sign in to verify your phone number."
         : status === "pending_review"
@@ -3533,7 +3269,7 @@ function renderAdminApplicationVerificationStep(form, application) {
   form.innerHTML = `<h2>Verify your email</h2>
     <p class="auth-subtitle">Enter the 6-digit code sent to ${escapeHtml(application.email)}.</p>
     ${application.existing ? `<p class="field-hint">${escapeHtml(application.message)}</p>` : ""}
-    <p class="field-hint">Your application will be reviewed by the Super Admin. Email verification and uploaded documents do not activate admin privileges.</p>
+    <p class="field-hint">Your application will be reviewed by the Super Admin. Email verification does not activate admin privileges.</p>
     <label>Email verification code<input name="emailCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
     <p class="form-feedback" role="status" aria-live="polite"></p>
     <button class="button button-primary button-full" type="submit">Verify email</button>
@@ -3556,26 +3292,22 @@ function renderSuperAdminBootstrapVerificationStep(form, application) {
 }
 
 function renderFirstSuperAdminSignupForm() {
-  return `<form class="auth-form" data-form="super-admin-bootstrap" enctype="multipart/form-data">
+  return `<form class="auth-form" data-form="super-admin-bootstrap">
     <div class="form-row"><label>Your full name<input type="text" name="name" maxlength="100" autocomplete="name" required></label><label>Email address<input type="email" name="email" maxlength="254" autocomplete="email" required></label></div>
-    <label>Create password<input type="password" name="password" minlength="12" maxlength="72" autocomplete="new-password" placeholder="At least 12 characters; 72 UTF-8 bytes max" required></label>
-    <label>Profile photo (JPG or PNG)<input type="file" name="profilePhoto" accept=".jpg,.jpeg,.png,image/jpeg,image/png" required></label>
-    <p class="field-hint">The first verified account becomes the global Super Admin. The photo is malware-scanned and limited to 10 MB. SMTP must be configured on production servers for email verification.</p>
+    <label>Create password<span class="password-input-wrap"><input type="password" name="password" data-password-input minlength="12" maxlength="72" autocomplete="new-password" placeholder="At least 12 characters; 72 UTF-8 bytes max" required><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label>
+    <p class="field-hint">The first verified account becomes the global Super Admin. SMTP must be configured on production servers for email verification.</p>
     <label class="remember-row"><input type="checkbox" name="termsAccepted" value="true" required><span>I agree to the Terms and Privacy Policy.</span></label>
     <button class="button button-primary button-full" type="submit">Send verification code ${icon("arrow")}</button><p class="form-feedback" role="status" aria-live="polite"></p>
   </form>`;
 }
 
 function renderAdminApplicationForm() {
-  return `<form class="auth-form" data-form="admin-signup" enctype="multipart/form-data">
+  return `<form class="auth-form" data-form="admin-signup">
     <div class="form-row"><label>Your full name<input type="text" name="name" maxlength="100" autocomplete="name" required></label><label>Email address<input type="email" name="email" maxlength="254" autocomplete="email" required></label></div>
-    <label>Create password<input type="password" name="password" minlength="12" maxlength="72" autocomplete="new-password" placeholder="At least 12 characters; 72 UTF-8 bytes max" required></label>
+    <label>Create password<span class="password-input-wrap"><input type="password" name="password" data-password-input minlength="12" maxlength="72" autocomplete="new-password" placeholder="At least 12 characters; 72 UTF-8 bytes max" required><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label>
     <label>Organization name<input type="text" name="organizationName" minlength="2" maxlength="160" autocomplete="organization" required></label>
-    <label>Profile photo (JPG or PNG)<input type="file" name="profilePhoto" accept=".jpg,.jpeg,.png,image/jpeg,image/png" required></label>
-    <label>Government ID (PDF, JPG or PNG)<input type="file" name="identityDocument" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" required></label>
-    <label>Organization authorization proof (PDF, JPG or PNG)<input type="file" name="authorizationDocument" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" required></label>
-    <p class="field-hint">Each file is malware-scanned and limited to 10 MB. Documents are available only to the Super Admin for manual review; their authenticity is not independently verified.</p>
-    <label class="remember-row"><input type="checkbox" name="termsAccepted" value="true" required><span>I agree to the Terms and Privacy Policy and consent to review of the submitted documents for this admin application.</span></label>
+    <p class="field-hint">Admin applications are reviewed by the Super Admin.</p>
+    <label class="remember-row"><input type="checkbox" name="termsAccepted" value="true" required><span>I agree to the Terms and Privacy Policy.</span></label>
     <button class="button button-primary button-full" type="submit">Submit admin application ${icon("arrow")}</button><p class="form-feedback" role="status" aria-live="polite"></p>
   </form>`;
 }
@@ -3593,7 +3325,7 @@ async function loadAdminOnboardingMode() {
     if (description) {
       description.textContent = firstAdmin
         ? "Create the first account with your profile details and email OTP. This account receives global Super Admin access."
-        : "Submit your organization and supporting documents. A Super Admin must review your request and assign your organization before admin access is enabled.";
+        : "Submit your organization details. A Super Admin must review your request and assign your organization before admin access is enabled.";
     }
   } catch (error) {
     if (!container.isConnected) return;
@@ -3617,7 +3349,7 @@ function renderAuth(route) {
     <section class="auth-layout">
       <div class="auth-brand-panel"><a class="brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><div class="auth-quote"><span class="quote-mark">${role === "parent" ? icon("users") : role === "admin" ? icon("shield") : ["teacher", "tutor", "educator"].includes(role) ? icon("help") : icon("book")}</span><h2>${role === "parent" ? "A clearer view of your child's learning." : role === "admin" ? "The right tools for a well-run academy." : ["teacher", "tutor", "educator"].includes(role) ? "Help every learner take their next step." : "Your next learning step starts here."}</h2><p>${role === "parent" ? "Stay connected to progress, classes, plans and family access." : role === "admin" ? "Manage academy operations across one connected admin workspace." : ["teacher", "tutor", "educator"].includes(role) ? "Support assigned learners, prepare classes and review learning." : "Continue your courses, practise skills and get support when you need it."}</p></div><div class="auth-panel-footer">Local account sign-in for ${role} · PostgreSQL demo</div></div>
       <div class="auth-form-panel"><div class="auth-form-wrap"><a class="brand auth-mobile-brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><a class="back-link" href="#login">← Choose a portal</a><p class="eyebrow">${role.toUpperCase()} PORTAL</p><h1>${title}</h1><p class="auth-subtitle">${subtitle}</p>
-        <form class="auth-form" data-form="login" data-role="${role}"><label>${accountLabel}<input type="${accountType}" name="account" placeholder="${accountPlaceholder}" autocomplete="${role === "student" ? "username" : "email"}" required></label><label>Password<span class="password-label"><a href="#${forgotRoute}">Forgot password?</a></span><input type="password" name="password" placeholder="Enter your password" autocomplete="current-password" required minlength="8"></label><label>MFA code <span class="subtle-label">ONLY IF ENABLED</span><input type="text" name="mfaCode" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code"></label><label class="remember-row"><input type="checkbox" name="remember" checked><span>Keep me signed in for this browser session</span></label><p class="form-feedback auth-feedback" role="status" aria-live="polite"></p><button class="button button-primary button-full" type="submit">Sign in to ${role} portal ${icon("arrow")}</button></form>
+        <form class="auth-form" data-form="login" data-role="${role}"><label>${accountLabel}<input type="${accountType}" name="account" placeholder="${accountPlaceholder}" autocomplete="${role === "student" ? "username" : "email"}" required></label><label>Password<span class="password-label"><a href="#${forgotRoute}">Forgot password?</a></span><span class="password-input-wrap"><input type="password" name="password" data-password-input placeholder="Enter your password" autocomplete="current-password" required minlength="8"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label><label>MFA code <span class="subtle-label">ONLY IF ENABLED</span><input type="text" name="mfaCode" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code"></label><label class="remember-row"><input type="checkbox" name="remember" checked><span>Keep me signed in for this browser session</span></label><p class="form-feedback auth-feedback" role="status" aria-live="polite"></p><button class="button button-primary button-full" type="submit">Sign in to ${role} portal ${icon("arrow")}</button></form>
         ${signupLink}<p class="auth-legal">Sign in with the account registered for this portal. Passwords are securely hashed on the local server.</p>
       </div></div>
     </section>`;
@@ -3625,7 +3357,7 @@ function renderAuth(route) {
     <section class="auth-layout">
       <div class="auth-brand-panel"><a class="brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><div class="auth-quote"><span class="quote-mark">${icon("lock")}</span><h2>Getting back on track starts with one step.</h2><p>We'll help you find your way back to your ${role} portal.</p></div><div class="auth-panel-footer">Local account recovery · PostgreSQL token</div></div>
       <div class="auth-form-panel"><div class="auth-form-wrap"><a class="brand auth-mobile-brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><a class="back-link" href="#${loginRole}-login">← Back to ${role} sign in</a><p class="eyebrow">${label} ACCOUNT RECOVERY</p><h1>Reset your password</h1><p class="auth-subtitle">Enter the email address linked to your ${role} account.</p>
-        <form class="auth-form" data-form="forgot" data-role="${role}"><label>Email address<input type="email" name="email" placeholder="you@example.com" autocomplete="email" required></label><div class="reset-token-field" hidden><label>Reset token<input type="text" name="token" autocomplete="one-time-code" placeholder="Enter the token from your email or local reset response"></label><label>New password<input type="password" name="password" minlength="8" autocomplete="new-password" placeholder="At least 8 characters"></label></div><button class="button button-primary button-full" type="submit">Send reset instructions ${icon("arrow")}</button><p class="form-feedback" role="status" aria-live="polite"></p></form>
+        <form class="auth-form" data-form="forgot" data-role="${role}"><label>Email address<input type="email" name="email" placeholder="you@example.com" autocomplete="email" required></label><div class="reset-token-field" hidden><label>Reset token<input type="text" name="token" autocomplete="one-time-code" placeholder="Enter the token from your email or local reset response"></label><label>New password<span class="password-input-wrap"><input type="password" name="password" data-password-input minlength="8" autocomplete="new-password" placeholder="At least 8 characters"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label></div><button class="button button-primary button-full" type="submit">Send reset instructions ${icon("arrow")}</button><p class="form-feedback" role="status" aria-live="polite"></p></form>
         <p class="auth-legal">Reset links expire after 30 minutes. Email delivery requires the local server's SMTP configuration; local-only development may display a one-time reset token.</p>
       </div></div>
     </section>`;
@@ -3686,7 +3418,7 @@ function renderAuth(route) {
         <div class="auth-brand-panel"><a class="brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><div class="auth-quote"><span class="quote-mark">✦</span><h2>A brighter path<br>to learning starts here.</h2><p>Create a family or educator account to access the learning workspace.</p></div><div class="auth-panel-footer">Parents manage learner accounts; educators complete verification.</div></div>
         <div class="auth-form-panel"><div class="auth-form-wrap"><a class="brand auth-mobile-brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><p class="eyebrow">GET STARTED</p><h1>Create your account</h1><p class="auth-subtitle">Choose a parent or educator account. Educator accounts require verification and staff approval.</p>
           <form class="auth-form" data-form="signup"><label>Account role<select name="role" data-signup-role required><option value="">Choose your role</option><option value="parent">Parent or guardian</option><option value="teacher">Teacher</option><option value="tutor">Tutor</option></select></label><label class="dual-educator-signup" hidden><input type="checkbox" name="dualEducator"><span>Enable both Teacher and Tutor workspaces</span><small>You can switch profiles after signing in. This grants access to both educator workspaces.</small></label>
-            <div class="form-row"><label>Your name<input type="text" name="name" placeholder="Your full name" autocomplete="name" required></label><label>Email address<input type="email" name="email" placeholder="you@example.com" autocomplete="email" required></label></div><label>Create password<input type="password" name="password" placeholder="At least 8 characters" autocomplete="new-password" required minlength="8"></label><label class="remember-row"><input type="checkbox" name="termsAccepted" value="true" required><span>I agree to the Terms and Privacy Policy. If I am a parent or guardian, I manage learner access.</span></label><button class="button button-primary button-full" type="submit">Create account ${icon("arrow")}</button><p class="form-feedback" role="status" aria-live="polite"></p></form>
+            <div class="form-row"><label>Your name<input type="text" name="name" placeholder="Your full name" autocomplete="name" required></label><label>Email address<input type="email" name="email" placeholder="you@example.com" autocomplete="email" required></label></div><label>Create password<span class="password-input-wrap"><input type="password" name="password" data-password-input placeholder="At least 8 characters" autocomplete="new-password" required minlength="8"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label><label class="remember-row"><input type="checkbox" name="termsAccepted" value="true" required><span>I agree to the Terms and Privacy Policy. If I am a parent or guardian, I manage learner access.</span></label><button class="button button-primary button-full" type="submit">Create account ${icon("arrow")}</button><p class="form-feedback" role="status" aria-live="polite"></p></form>
           <p class="auth-switch">Setting up a learner? <a href="#family-setup">Continue to family linking</a></p><p class="auth-switch">Already have an account? <a href="#login">Sign in</a></p><p class="auth-legal">Accounts are saved in PostgreSQL on this server. Passwords are stored as secure hashes.</p>
         </div></div>
       </section>`,
@@ -3702,7 +3434,7 @@ function renderAuth(route) {
       <section class="auth-layout">
         <div class="auth-brand-panel"><a class="brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><div class="auth-quote"><span class="quote-mark">↗</span><h2>Getting back on track<br>starts with one step.</h2><p>We'll help you find your way back to your learning space.</p></div><div class="auth-panel-footer">Your learning journey is waiting.</div></div>
         <div class="auth-form-panel"><div class="auth-form-wrap"><a class="brand auth-mobile-brand" href="#splash" aria-label="EduPilot home"><img class="brand-logo" src="assets/edupilot-logo.jpeg" alt="EduPilot Home Schooling" /></a><a class="back-link" href="#login">← Back to sign in</a><p class="eyebrow">ACCOUNT RECOVERY</p><h1>Forgot your password?</h1><p class="auth-subtitle">Enter the email address linked to your account. We'll show a confirmation here.</p>
-          <form class="auth-form" data-form="forgot"><label>Email address<input type="email" name="email" placeholder="you@example.com" autocomplete="email" required></label><div class="reset-token-field" hidden><label>Reset token<input type="text" name="token" autocomplete="one-time-code" placeholder="Enter the token from your email or local reset response"></label><label>New password<input type="password" name="password" minlength="8" autocomplete="new-password" placeholder="At least 8 characters"></label></div><button class="button button-primary button-full" type="submit">Send reset instructions ${icon("arrow")}</button><p class="form-feedback" role="status" aria-live="polite"></p></form>
+          <form class="auth-form" data-form="forgot"><label>Email address<input type="email" name="email" placeholder="you@example.com" autocomplete="email" required></label><div class="reset-token-field" hidden><label>Reset token<input type="text" name="token" autocomplete="one-time-code" placeholder="Enter the token from your email or local reset response"></label><label>New password<span class="password-input-wrap"><input type="password" name="password" data-password-input minlength="8" autocomplete="new-password" placeholder="At least 8 characters"><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label></div><button class="button button-primary button-full" type="submit">Send reset instructions ${icon("arrow")}</button><p class="form-feedback" role="status" aria-live="polite"></p></form>
           <p class="auth-legal">Reset tokens expire after 30 minutes. Email delivery requires the local server's SMTP configuration; local-only development may display a one-time reset token.</p>
         </div></div>
       </section>`,
@@ -4036,7 +3768,7 @@ function renderFamilyPlannerPage(route) {
   const data = familyPlannerState;
   const leaderboardConsentPanel = route === "parent-monitoring"
     ? `<section class="panel">${cardHeader("Leaderboard privacy")}
-        <p>Turning sharing on makes the chosen display name, profile photo (or a default avatar), XP and rank visible to all signed-in EduPilot users. Date of birth, certificates, email and academic details stay private. You can revoke consent at any time.</p>
+        <p>Turning sharing on makes the chosen display name, XP and rank visible to all signed-in EduPilot users. Previously stored profile photos, date of birth, certificates, email and academic details stay private. You can revoke consent at any time.</p>
         <div class="spec-record-list">${data.leaderboardError
     ? `<p role="alert">Leaderboard privacy settings unavailable: ${escapeHtml(data.leaderboardError)}</p><button class="secondary-button" type="button" data-planner-action="reload">Try again</button>`
     : data.leaderboardLearners.length
@@ -4873,8 +4605,8 @@ const specPageData = {
   },
   "content-ingestion": {
     description: "Submit a licensed learning resource to a safe ingestion pipeline before review and publication.",
-    notice: "Do not upload personal or licensed content in this static demo. No file leaves your device.",
-    stats: [["0", "Files uploaded"], ["Malware scan", "Required"], ["Expert approval", "Before publish"]],
+    notice: "File intake is disabled. This static demo accepts no uploaded content.",
+    stats: [["Disabled", "File intake"], ["Unavailable", "Malware scanning"], ["Expert approval", "Before publish"]],
     section: "Resource intake and metadata",
     fields: [["Resource file", "file", "Choose a licensed PDF or notes file"], ["Board", "select", "Sindh Board"], ["Grade", "select", "Grade 9|Grade 10"], ["Subject", "select", "Mathematics|General Science|English|Computer Science"], ["Chapter and edition", "text", "Chapter 3 · sample edition"], ["License reference", "text", "Required permission or license record"]],
     items: [["Pipeline", "Malware scan → parse/OCR → quality check → metadata → expert approval.", "Not started"], ["Retrieval", "Only approved, licensed, current content may be embedded and retrieved.", "Gated"]],
@@ -5092,7 +4824,7 @@ const specPageData = {
     stats: [["10", "Recorded challenges"], ["12", "Activity badges"], ["2", "In-app cosmetics"]],
     section: "Tenant reward policy",
     fields: [["Reward trigger", "select", "Complete a lesson|Finish a practice set|Reach a weekly goal|Teacher-reviewed project"], ["Reward type", "select", "XP only|Demo coins|Badge|Certificate preview"], ["Challenge category", "select", "Learning streak|Skill practice|Project completion|Team collaboration"], ["Leaderboard scope", "select", "No public ranking|Private to learner|Guardian-approved group"], ["Parent privacy controls", "checkbox", "Require guardian approval before showing rankings"], ["Certificate rule", "select", "Participation only|Teacher-reviewed achievement|No certificate"], ["Competition review note", "textarea", "Describe fairness, safety, and accessibility considerations"]],
-    items: [["Daily practice", "Progress from published, server-scored learning activity.", "Account-backed", "challenges"], ["Study theme", "In-app cosmetic unlock requiring guardian approval.", "Internal only", "rewards"], ["Leaderboard", "Chosen display name and profile photo only after guardian consent.", "Consent-gated", "leaderboard"]],
+    items: [["Daily practice", "Progress from published, server-scored learning activity.", "Account-backed", "challenges"], ["Study theme", "In-app cosmetic unlock requiring guardian approval.", "Internal only", "rewards"], ["Leaderboard", "Chosen display name only after guardian consent.", "Consent-gated", "leaderboard"]],
     action: "Save tenant reward policy",
     links: [["Student challenges", "challenges"], ["Student rewards", "rewards"], ["Leaderboard preview", "leaderboard"]],
   },
@@ -5170,7 +4902,7 @@ function renderMockField([label, type, value, required], savedValues = {}, addit
     return `<label class="mock-field">${fieldLabel}<select name="${name}" ${optionalFilter ? "" : "required"}><option value="" ${savedValue ? "" : "selected"}>Choose an option</option>${options.map((option) => `<option value="${escapeHtml(option.value)}" ${savedValue === option.value ? "selected" : ""}>${escapeHtml(option.label)}</option>`).join("")}</select></label>`;
   }
   if (type === "textarea") return `<label class="mock-field">${fieldLabel}<textarea name="${name}" placeholder="${value}" rows="3" required>${escapeHtml(savedValue ?? "")}</textarea></label>`;
-  if (type === "file") return `<label class="mock-field">${fieldLabel}<input name="${name}" type="file" accept=".pdf,.doc,.docx,.txt"><small class="field-hint">${value}</small></label>`;
+  if (type === "file") return "";
   return `<label class="mock-field">${fieldLabel}<input name="${name}" type="${type}" placeholder="${value}" ${savedValue ? `value="${escapeHtml(savedValue)}"` : ""} ${type === "search" || type === "date" || type === "time" ? "" : "required"}></label>`;
 }
 
@@ -5358,8 +5090,6 @@ function renderSpecPage(route) {
     localBackendPanel = `<section class="panel">${cardHeader("Local learning passport", '<span class="subtle-label">DRAFT JSON EXPORT</span>')}<p class="report-copy">Export local learner evidence as a clearly labeled, non-certified passport draft.</p><button class="secondary-button" type="button" data-action="download-learning-passport">${icon("download")} Download passport JSON</button></section>`;
   } else if (route === "analytics-studio") {
     localBackendPanel = `<section class="panel">${cardHeader("PostgreSQL learning analytics", '<span class="subtle-label">LOCAL AGGREGATE</span>')}<p class="report-copy">Load aggregate evidence and server-recorded exam values.</p><button class="secondary-button" type="button" data-action="load-postgres-analytics">${icon("chart")} Load local analytics</button><div id="postgres-analytics-output" class="spec-stats"></div></section>`;
-  } else if (route === "content-ingestion") {
-    localBackendPanel = `<section class="panel">${cardHeader("Local file upload", '<span class="subtle-label">POSTGRESQL METADATA · LOCAL STORAGE</span>')}<form class="mock-form" data-form="local-upload"><div class="mock-fields"><label class="mock-field"><span>File (up to 10 MB)</span><input name="file" type="file" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status"></p><button class="button button-primary" type="submit">Upload locally</button></div></form></section>`;
   } else if (route === "finance-reconciliation" || route === "refund-admin" || route === "invoices") {
     localBackendPanel = `<section class="panel">${cardHeader("Local payment and refund APIs", '<span class="subtle-label">MANUAL FINANCE WORKFLOW</span>')}<p class="report-copy">Review plan invoices and submitted JazzCash references. Verify the transfer independently before marking an invoice paid; this creates a one-month plan record but does not move money or gate app features.</p><div class="spec-record-actions"><button class="secondary-button" type="button" data-action="load-local-finance">${icon("credit")} Load finance records</button></div><div id="local-finance-output" class="spec-record-list"></div></section>`;
   }
@@ -5384,7 +5114,7 @@ const familyCollaborationRoutes = {
   "learning-materials": {
     kind: "material",
     title: "Learning materials",
-    description: "Submit learning materials, source notes, and scanned attachments for the assigned educator to review.",
+    description: "Submit learning-material details and source notes for the assigned educator to review.",
   },
   "family-rewards": {
     kind: "reward",
@@ -5394,7 +5124,7 @@ const familyCollaborationRoutes = {
   "development-library": {
     kind: "library",
     title: "Family library",
-    description: "Share a library resource or activity with the assigned educator, including optional scanned attachments.",
+    description: "Share a library resource or activity with the assigned educator.",
   },
   "tutor-management": {
     kind: "tutor_request",
@@ -5416,7 +5146,7 @@ const familyCollaborationRoutes = {
 function renderFamilyRecordFields(route, details = {}, includeFiles = true, curricula = []) {
   const fieldValue = (name) => escapeHtml(String(details[name] ?? ""));
   const selected = (name, value) => String(details[name] ?? "") === value ? "selected" : "";
-  const commonAttachment = includeFiles ? `<label class="mock-field"><span>Attachments · up to 5 files, 10 MB each</span><input name="files" type="file" multiple accept=".pdf,.csv,.xls,.xlsx,.jpg,.jpeg,.png,.gif,.webp,.mp3,.wav,.ogg,.mp4,.webm,.doc,.docx,.txt"><small class="field-hint">PDF, spreadsheet, or booklist files are malware-scanned before secure storage. Only the linked family and authorized educator can download them.</small></label>` : "";
+  const commonAttachment = "";
   if (route === "family-records") return `
     <label class="mock-field"><span>Submission title</span><input name="title" maxlength="180" value="${fieldValue("title") || "Learning profile update"}" required></label>
     <label class="mock-field"><span>Age band (optional)</span><select name="ageBand"><option value="">Not provided</option>${["5–7", "8–10", "11–14", "15–17"].map((item) => `<option ${selected("ageBand", item)}>${item}</option>`).join("")}</select></label>
@@ -5625,7 +5355,7 @@ async function renderFamilyCollaborationPage(route) {
     let parentForm = "";
     if (canCreate) {
       parentForm = learners.length ? `<section class="panel"><h2>${parent ? "Create a family submission" : "Create a learner record"}</h2>
-        <p>${escapeHtml(config.description)} Files are uploaded to the app server only after a clean malware scan.</p>
+        <p>${escapeHtml(config.description)} File attachments are disabled; previously stored attachments remain available in existing records.</p>
         <form class="mock-form" data-form="family-record-submit" data-route="${escapeHtml(route)}" data-kind="${escapeHtml(config.kind)}">
           <div class="mock-fields">
             <label class="mock-field"><span>${student ? "Your learner account" : "Linked learner"}</span><select name="learnerId" data-family-learner required ${student ? "disabled" : ""}>${learnerOptions}</select>${student ? `<input type="hidden" name="learnerId" value="${escapeHtml(account.id)}">` : ""}</label>
@@ -5639,7 +5369,7 @@ async function renderFamilyCollaborationPage(route) {
     }
     const rows = recordsData.records.map((record) => renderFamilyRecordCard(record, account, route, approvedCurricula)).join("");
     const educatorNote = educator
-      ? `<div class="sample-banner">${icon("shield")}<span>Only submissions assigned to you or to educators assigned to these learners are shown. Parent replies and educator feedback are saved in the thread; uploaded files are malware-scanned and access-controlled.</span></div>`
+      ? `<div class="sample-banner">${icon("shield")}<span>Only submissions assigned to you or to educators assigned to these learners are shown. Parent replies and educator feedback are saved in the thread. New file attachments are disabled; existing attachments remain access-controlled.</span></div>`
       : `<div class="sample-banner">${icon("shield")}<span>Submissions are private to your linked family and the assigned educator team. Academic plans are planning records, reward requests do not create monetary value, and profile notes do not change verified account details.</span></div>`;
     const content = `${educatorNote}${parentForm}
       <section class="panel"><div class="section-heading"><h2>${parent ? "Your family submissions" : "Family submissions for your learners"}</h2><span class="status-chip status-progress">${recordsData.records.length} record${recordsData.records.length === 1 ? "" : "s"}</span></div>
@@ -5929,7 +5659,7 @@ function renderHomeOperationsPage(route) {
   if (route === "family-records") {
     const profileRows = state.profiles.map((profile) => renderHomeOperationsRecord(
       `${profile.name} · ${profile.ageBand} years`,
-      `${profile.grade} · ${profile.curriculum} · Guardian: ${profile.guardianName} · Emergency contact: ${profile.emergencyName} (${profile.emergencyPhone}) · Document: ${profile.document}`,
+      `${profile.grade} · ${profile.curriculum} · Guardian: ${profile.guardianName} · Emergency contact: ${profile.emergencyName} (${profile.emergencyPhone})`,
       profile.id === learner.id ? "Active learner" : "Linked demo learner",
       profile.id === learner.id ? "" : `<button class="secondary-button" type="button" data-homeops-action="select-profile" data-profile-id="${escapeHtml(profile.id)}">Make active</button>`,
     )).join("");
@@ -5937,7 +5667,7 @@ function renderHomeOperationsPage(route) {
       ...activeAssignments.map((item) => [item.title, `${item.subject} · ${item.status}${item.grade ? ` · ${item.grade}/${item.maxScore}` : ""}`, item.status]),
       ...activeExams.map((item) => [item.title, `${item.type} · ${item.subject}${item.score !== undefined ? ` · ${item.score}/${item.maxScore}` : ""}`, item.resultStatus ?? "Planned"]),
     ].map(([entryTitle, detail, status]) => renderHomeOperationsRecord(entryTitle, detail, status)).join("");
-    content = `<div class="sample-banner">${icon("shield")}<span>Use fictional details only. Profiles, contacts, and permissions are saved to your account; document uploads remain local metadata only; identity, family relationships, and documents are not verified.</span></div>
+    content = `<div class="sample-banner">${icon("shield")}<span>Use fictional details only. Profiles, contacts, and permissions are saved to your account; identity and family relationships are not verified.</span></div>
       <section class="panel">${cardHeader("Children and sibling profiles", `<span class="subtle-label">${state.profiles.length} DEMO LEARNERS</span>`)}<div class="spec-record-list">${profileRows || '<p class="empty-state">No demo learner profiles yet.</p>'}</div></section>
       ${formPanel("Register another learner", "add-profile", `
         <label class="mock-field"><span>Student name</span><input name="name" maxlength="80" placeholder="Fictional learner name" required></label>
@@ -5949,7 +5679,6 @@ function renderHomeOperationsPage(route) {
         <label class="mock-field"><span>Emergency contact name</span><input name="emergencyName" placeholder="Fictional contact"></label>
         <label class="mock-field"><span>Emergency contact number</span><input name="emergencyPhone" type="tel" placeholder="Do not enter a real number"></label>
         <label class="mock-field"><span>Learning preference</span><select name="preferences" required>${optionList(["Step by step", "Read and practise", "Watch and discuss", "Build a project"])}</select></label>
-        <label class="mock-field"><span>Profile document · metadata only</span><input name="document" type="file" accept=".pdf,.jpg,.png"><small class="field-hint">The selected file is not uploaded; only its filename is noted.</small></label>
         <label class="mock-check"><input name="tutorAccess" type="checkbox" checked><span>Allow assigned tutor access in this demo</span></label>
         <label class="mock-check"><input name="reportsAccess" type="checkbox" checked><span>Include this learner in family reports</span></label>`, "Add demo learner")}
       <section class="panel">${cardHeader(`Academic history · ${learner.name}`, '<span class="subtle-label">SESSION DEMO RECORDS</span>')}<div class="spec-record-list">${historyRows || '<p class="empty-state">Assignments and exam results will appear here after you create demo records.</p>'}</div><div class="spec-record-actions"><a class="secondary-button" href="#academic-year">Academic plan ${icon("arrow")}</a><a class="secondary-button" href="#exams-reports">Shared course schoolwork ${icon("arrow")}</a><a class="secondary-button" href="#home-legacy-assignments">Private Home School assignments ${icon("arrow")}</a><a class="secondary-button" href="#home-legacy-exams">Private Home School mock exams ${icon("arrow")}</a></div></section>`;
@@ -5996,7 +5725,6 @@ function renderHomeOperationsPage(route) {
         <label class="mock-field"><span>Grade</span><input name="grade" value="${escapeHtml(learner.grade)}" required></label>
         <label class="mock-field"><span>Chapter / topic</span><input name="chapter" placeholder="Chapter, unit, or topic" required></label>
         <label class="mock-field"><span>Source URL or citation</span><input name="source" placeholder="Optional demo reference"></label>
-        <label class="mock-field"><span>Choose a file · metadata only</span><input name="file" type="file" accept=".pdf,.mp4,.mp3,.doc,.docx"><small class="field-hint">Files remain on your device; this prototype does not upload them.</small></label>
         <label class="mock-check"><input name="offline" type="checkbox"><span>Mark as a planned offline resource</span></label>`, "Save resource metadata")}
       <section class="panel">${cardHeader("Learner materials", `<span class="subtle-label">${state.materials.filter((item) => item.profileId === learner.id).length} SESSION ITEMS</span>`)}<div class="spec-record-list">${rows || '<p class="empty-state">Add demo lesson or resource metadata to see it here.</p>'}</div><div class="spec-record-actions"><a class="secondary-button" href="#development-library">Open digital library ${icon("arrow")}</a><a class="secondary-button" href="#academic-year">Map curriculum objectives ${icon("arrow")}</a></div></section>`;
   } else if (route === "assignments-hub") {
@@ -6007,7 +5735,7 @@ function renderHomeOperationsPage(route) {
       item.status,
       item.status.startsWith("Graded") ? `<button class="secondary-button" type="button" data-homeops-action="resubmit-assignment" data-assignment-id="${escapeHtml(item.id)}">Resubmit</button>` : "",
     )).join("");
-    content = `<div class="sample-banner">${icon("shield")}<span>Assignment status, submissions, feedback, and marks are fictional session data. File and image selections are metadata only; no files are uploaded or grades published.</span></div>${profileSwitcher}
+    content = `<div class="sample-banner">${icon("shield")}<span>Assignment status, submissions, feedback, and marks are fictional session data; no files are uploaded or grades published.</span></div>${profileSwitcher}
       ${formPanel("Create subject or chapter homework", "create-assignment", `
         <label class="mock-field"><span>Assignment title</span><input name="title" maxlength="120" placeholder="Homework or project title" required></label>
         <label class="mock-field"><span>Assignment type</span><select name="type" required>${optionList(["Homework", "Practice quiz", "Reading response", "Project", "Practical activity"])}</select></label>
@@ -6017,9 +5745,9 @@ function renderHomeOperationsPage(route) {
         <label class="mock-field"><span>Maximum points</span><input name="maxScore" type="number" min="1" max="1000" value="10" required></label>
         <label class="mock-field"><span>Grading mode</span><select name="gradingMode" required>${optionList(["Manual teacher review", "Illustrative automatic check", "Parent feedback only"])}</select></label>
         <label class="mock-field"><span>Late submission policy</span><select name="latePolicy" required>${optionList(["Accept and label late", "Request parent review", "No late work · sample policy"])}</select></label>
-        <label class="mock-field"><span>Attachment · metadata only</span><input name="attachment" type="file" accept=".pdf,.jpg,.png,.doc,.docx"><small class="field-hint">File and image uploads are not connected.</small></label>`, "Create assignment")}
+        `, "Create assignment")}
       <div class="homeops-two-column">
-        <section class="panel">${cardHeader("Submit or complete online")}<p class="demo-disclaimer">A learner can enter a short response or select a local file; neither is uploaded.</p>${activeAssignments.length ? `<form class="mock-form" data-form="home-ops" data-home-flow="submit-assignment"><div class="mock-fields"><label class="mock-field"><span>Assignment</span><select name="assignmentId" required>${assignmentOptions}</select></label><label class="mock-field"><span>Written response</span><textarea name="response" rows="3" maxlength="1000" placeholder="Type a fictional response"></textarea></label><label class="mock-field"><span>Image / document · metadata only</span><input name="submissionFile" type="file" accept=".pdf,.jpg,.png,.doc,.docx"></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save learner submission</button></div></form>` : '<p class="empty-state">Create a sample assignment before submitting learner work.</p>'}</section>
+        <section class="panel">${cardHeader("Submit or complete online")}<p class="demo-disclaimer">A learner can enter a short response; no file upload is available.</p>${activeAssignments.length ? `<form class="mock-form" data-form="home-ops" data-home-flow="submit-assignment"><div class="mock-fields"><label class="mock-field"><span>Assignment</span><select name="assignmentId" required>${assignmentOptions}</select></label><label class="mock-field"><span>Written response</span><textarea name="response" rows="3" maxlength="1000" placeholder="Type a fictional response"></textarea></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save learner submission</button></div></form>` : '<p class="empty-state">Create a sample assignment before submitting learner work.</p>'}</section>
         <section class="panel">${cardHeader("Teacher grading and feedback")}<p class="demo-disclaimer">Marks and comments are illustrative; no academic grade is issued.</p>${activeAssignments.length ? `<form class="mock-form" data-form="home-ops" data-home-flow="grade-assignment"><div class="mock-fields"><label class="mock-field"><span>Submitted assignment</span><select name="assignmentId" required>${assignmentOptions}</select></label><label class="mock-field"><span>Sample score</span><input name="score" type="number" min="0" max="1000" required></label><label class="mock-field"><span>Feedback</span><textarea name="feedback" rows="3" maxlength="500" required></textarea></label><label class="mock-field"><span>Next step</span><select name="nextStep" required>${optionList(["Complete", "Revise and resubmit", "Discuss with tutor"])}</select></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save provisional feedback</button></div></form>` : '<p class="empty-state">Assignments appear here after creation.</p>'}</section>
       </div>
       <section class="panel">${cardHeader("Assignment progress", `<span class="subtle-label">${activeAssignments.length} ITEMS · ${activeAssignments.filter((item) => item.status.startsWith("Graded")).length} REVIEWED</span>`)}<div class="spec-record-list">${assignmentRows || '<p class="empty-state">Create a homework item to begin the demo workflow.</p>'}</div></section>`;
@@ -6119,7 +5847,6 @@ function renderHomeOperationsPage(route) {
         <label class="mock-field"><span>Format</span><select name="format" required>${optionList(["Digital book", "PDF worksheet", "Video", "Audio", "Flashcards", "Educational game", "Science experiment", "Reading material"])}</select></label>
         <label class="mock-field"><span>Subject / development area</span><select name="subject" required>${optionList(developmentAreas)}</select></label>
         <label class="mock-field"><span>Grade range</span><input name="grade" placeholder="e.g. Grades 5–7" required></label>
-        <label class="mock-field"><span>Parent upload · metadata only</span><input name="file" type="file" accept=".pdf,.jpg,.png,.mp3,.mp4"><small class="field-hint">The file is not uploaded; only its name is recorded.</small></label>
         <label class="mock-field"><span>Source / note</span><input name="source" placeholder="Optional demo citation or note"></label>`, "Add library item")}
       ${formPanel("Record a child-development activity", "add-development-activity", `
         <label class="mock-field"><span>Development area</span><select name="area" required>${optionList(developmentAreas)}</select></label>
@@ -6185,7 +5912,6 @@ function renderHomeOperationsPage(route) {
         <label class="mock-field"><span>Subject</span><select name="subject" required>${optionList(["Mathematics", "Reading and writing", "Science", "Technology", "Life skills"])}</select></label>
         <label class="mock-field"><span>Topic or learning need</span><textarea name="topic" rows="2" maxlength="300" placeholder="Use fictional example text only" required></textarea></label>
         <label class="mock-field"><span>Difficulty</span><select name="difficulty" required>${optionList(["Starting", "Practising", "Confident", "Not applicable"])}</select></label>
-        <label class="mock-field"><span>Voice or image attachment · metadata only</span><input name="inputFile" type="file" accept="image/*,audio/*"><small class="field-hint">No media is uploaded or analyzed.</small></label>
       </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Show scripted preview</button></div></form></section>
       <section class="panel">${cardHeader("Preview history")}<div class="spec-record-list">${previewRows || '<p class="empty-state">Run a sample preview to see it here.</p>'}</div><p class="demo-disclaimer">Generated text is not instructional advice. A parent or teacher should review any real learning plan.</p></section>`;
   } else if (route === "school-admin-settings") {
@@ -6242,7 +5968,7 @@ function renderHomeOperationsPage(route) {
         <label class="mock-check"><input name="securityReviewed" type="checkbox" ${settings.securityReviewed ? "checked" : ""}><span>Security checklist preview reviewed</span></label>
       </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Save admin preview</button></div></form></section>
       <section class="panel">${cardHeader("Role and access-control preview")}<p class="demo-disclaimer">Role entries are labels for the prototype only; they grant no access permissions.</p><form class="mock-form" data-form="home-ops" data-home-flow="add-role-entry"><div class="mock-fields"><label class="mock-field"><span>Name</span><input name="name" maxlength="80" placeholder="Fictional user" required></label><label class="mock-field"><span>Role</span><select name="role" required>${optionList(["Student", "Parent", "Teacher", "Tutor", "Admin"])}</select></label><label class="mock-field"><span>Scope</span><input name="scope" placeholder="e.g. Child profile · demo" required></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Add role preview</button></div></form><div class="spec-record-list">${roleRows || '<p class="empty-state">No role previews configured.</p>'}</div></section></div>
-      <div class="homeops-two-column"><section class="panel">${cardHeader("Backup and recovery preview")}<p class="report-copy">Export downloads this browser demo's known fictional records. You can restore a versioned backup created by this prototype; imported files are validated before they replace local session data.</p><div class="spec-record-actions"><button class="button button-primary" type="button" data-homeops-action="download-demo-backup">Download demo backup JSON</button></div><form class="mock-form" data-form="home-ops" data-home-flow="record-recovery-request"><div class="mock-fields"><label class="mock-field"><span>EduPilot demo backup JSON</span><input name="recoveryFile" type="file" accept=".json,application/json" required><small class="field-hint">Only a valid versioned EduPilot demo backup is restored. The file stays in this browser.</small></label><label class="mock-check"><input name="confirmReplace" type="checkbox" required><span>I understand this replaces the current local demo records.</span></label><label class="mock-field"><span>Recovery note</span><input name="recoveryNote" maxlength="200" placeholder="Optional demo note"></label></div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="submit">Validate and restore local demo</button></div></form><div class="spec-record-list">${recoveryRows || '<p class="empty-state">No recovery requests recorded.</p>'}</div></section>
+      <div class="homeops-two-column"><section class="panel">${cardHeader("Backup and recovery preview")}<p class="report-copy">Download exports this browser demo's known fictional records. Restoring data from a file is disabled.</p><div class="spec-record-actions"><button class="button button-primary" type="button" data-homeops-action="download-demo-backup">Download demo backup JSON</button></div><div class="spec-record-list">${recoveryRows || '<p class="empty-state">No recovery requests recorded.</p>'}</div></section>
       <section class="panel">${cardHeader("Privacy, security, and audit preview")}<div class="report-stat-row"><div><strong>${settings.privacyReviewed ? "Reviewed" : "Pending"}</strong><span>Privacy notice preview</span></div><div><strong>${settings.securityReviewed ? "Reviewed" : "Pending"}</strong><span>Security checklist preview</span></div><div><strong>Session only</strong><span>Data handling</span></div></div><div class="spec-record-list">${auditRows || '<p class="empty-state">Admin actions will appear in the local preview audit.</p>'}</div><p class="demo-disclaimer">Production-grade access control, consent records, encryption, retention, audit exports, and disaster recovery remain outside this UI prototype.</p></section></div>
       <section class="panel">${cardHeader("Public website content editor", '<span class="subtle-label">PUBLISHED CONTENT</span>')}${publicSiteStatus}<form class="mock-form" data-form="public-content-editor"><div class="mock-fields">
         <label class="mock-field"><span>Page</span><select name="page">${publicPageLinks.filter(([, target]) => editablePublicPageRoutes.includes(target)).map(([label, target]) => `<option value="${target}" ${target === editorRoute ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}</select></label>
@@ -7119,18 +6845,13 @@ async function renderAccountServicePage(route) {
         <form class="mock-form" data-form="family-link"><div class="mock-fields">
           <label class="mock-field"><span>Learner name</span><input name="name" maxlength="100" autocomplete="name" required></label>
           <label class="mock-field"><span>Learner email / sign-in</span><input name="email" type="email" maxlength="254" autocomplete="email" required></label>
-          <label class="mock-field"><span>Initial password</span><input name="password" type="password" minlength="8" autocomplete="new-password" required></label>
+          <label class="mock-field"><span>Initial password</span><span class="password-input-wrap"><input name="password" type="password" data-password-input minlength="8" autocomplete="new-password" required><button class="password-toggle" type="button" data-action="toggle-password" aria-label="Show password" aria-pressed="false">${icon("eye")}</button></span></label>
           <label class="mock-field"><span>Your relationship</span><select name="relationship" required><option value="">Choose relationship</option><option>Parent</option><option>Legal guardian</option><option>Caregiver</option></select></label>
           <label class="mock-field"><span>Date of birth</span><input name="dateOfBirth" type="date" max="${new Date().toISOString().slice(0, 10)}" required><small>Age is calculated automatically and is never manually entered.</small></label>
-          <label class="mock-field"><span>Profile photo (optional)</span><input name="profilePhoto" type="file" accept=".jpg,.jpeg,.png,image/jpeg,image/png"><small>JPG or PNG, up to 10 MB. Private by default.</small></label>
           ${academicSetupFields}
           ${curricula.length ? "" : '<label class="mock-field"><span>Academic year (optional)</span><input name="academicYear" maxlength="20" placeholder="e.g. 2025-26"></label>'}
-          <label class="mock-field"><span>Certificate files (optional)</span><input name="certificateFiles" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"><small>Up to five PDF/JPG/PNG files, 10 MB each. File names are used as titles; the title field below overrides the first one.</small></label>
-          <label class="mock-field"><span>First certificate title (optional)</span><input name="certificateTitle" maxlength="120"></label>
-          <label class="mock-field"><span>Issuing organization (optional)</span><input name="certificateIssuer" maxlength="120"></label>
-          <label class="mock-field"><span>Certificate issue date (optional)</span><input name="certificateIssueDate" type="date" max="${new Date().toISOString().slice(0, 10)}"></label>
           <label class="mock-field"><span>Leaderboard display name (required only if sharing)</span><input name="leaderboardDisplayName" maxlength="40" placeholder="A chosen name, not the student's email"></label>
-          <label class="mock-check"><input type="checkbox" name="leaderboardOptIn"><span>I consent to show this display name, profile photo, XP and rank to all signed-in EduPilot users. I can withdraw this consent at any time.</span></label>
+          <label class="mock-check"><input type="checkbox" name="leaderboardOptIn"><span>I consent to show this display name, XP and rank to all signed-in EduPilot users. I can withdraw this consent at any time.</span></label>
           <label class="mock-check"><input type="checkbox" name="guardianConsent" required><span>I confirm I am authorized to create and manage this learner account.</span></label>
         </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Create learner and link account</button></div></form></section>`;
     } else if (route === "account-profile") {
@@ -7199,7 +6920,7 @@ function renderPrivateStudentProfile(profile = {}, certificates = []) {
       <p><strong>Date of birth:</strong> ${escapeHtml(profile.dateOfBirth || "Not provided")} · <strong>Age:</strong> ${profile.age == null ? "—" : escapeHtml(String(profile.age))}</p>
       <p><strong>Board / pathway:</strong> ${escapeHtml(academic.board || "Not provided")} · <strong>Curriculum:</strong> ${escapeHtml(academic.curriculum || "Not provided")} · <strong>Class / grade:</strong> ${escapeHtml(academic.grade || "Not provided")}</p>
       <p><strong>Academic year:</strong> ${escapeHtml(academic.academicYear || "Not provided")} · <strong>Subjects:</strong> ${escapeHtml(subjectList)}</p>
-      <p><strong>Certificates:</strong> ${certificateList || "None uploaded"}</p>
+      <p><strong>Certificates:</strong> ${certificateList || "None on file"}</p>
       <p class="field-hint">Date of birth and certificate files are private to you, your linked parent/guardian, and authorized reviewers. Leaderboard sharing reveals only the consented display name, photo, XP and rank to signed-in EduPilot users.</p>
     </div>
   </section>`;
@@ -7215,19 +6936,6 @@ async function handleAccountServiceForm(form) {
   if (feedback) feedback.textContent = "Saving…";
   try {
     if (formType === "family-link") {
-      const photo = values.get("profilePhoto");
-      const certificates = values.getAll("certificateFiles").filter((file) => file instanceof File && file.name);
-      if (certificates.length > 5) throw new Error("Attach no more than five certificate files.");
-      if ([photo, ...certificates].some((file) => file instanceof File && file.size > 10 * 1024 * 1024)) {
-        throw new Error("Each photo or certificate must be no larger than 10 MB.");
-      }
-      if (!certificates.length && (
-        String(values.get("certificateTitle") || "").trim()
-        || String(values.get("certificateIssuer") || "").trim()
-        || String(values.get("certificateIssueDate") || "").trim()
-      )) {
-        throw new Error("Certificate details require at least one certificate file.");
-      }
       if (values.has("leaderboardOptIn") && String(values.get("leaderboardDisplayName") || "").trim().length < 2) {
         throw new Error("Choose a leaderboard display name before enabling sharing.");
       }
@@ -7249,12 +6957,15 @@ async function handleAccountServiceForm(form) {
         values.set("academicYear", String(values.get("academicYear") || "").trim());
         values.set("subjects", String(values.get("subjects") || "").trim());
       }
-      values.set("certificateTitle", String(values.get("certificateTitle") || "").trim());
-      values.set("certificateIssuer", String(values.get("certificateIssuer") || "").trim());
       values.set("leaderboardDisplayName", String(values.get("leaderboardDisplayName") || "").trim());
       values.set("leaderboardOptIn", values.has("leaderboardOptIn") ? "true" : "false");
       values.set("guardianConsent", values.has("guardianConsent") ? "true" : "false");
-      const data = await edupilotApi.request("/api/family/learners", { method: "POST", body: values });
+      const payload = Object.fromEntries(values.entries());
+      payload.selectedSubjects = values.getAll("selectedSubjects");
+      const data = await edupilotApi.request("/api/family/learners", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
       renderFamilyAccountEmailVerificationStep(form, data);
       return true;
     } else if (formType === "account-profile") {
@@ -7425,9 +7136,10 @@ async function renderEducatorApplicationsPage() {
           <p><strong>Email:</strong> ${escapeHtml(application.email)} · ${application.email_verified_at ? "verified" : "not verified"}</p>
           <p><strong>Requested organization:</strong> ${escapeHtml(application.organization_name)}</p>
           <p><strong>Applied:</strong> ${new Date(application.created_at).toLocaleString()}</p>
-          <a class="secondary-button" href="/api/admin-applications/${encodeURIComponent(application.id)}/identity-document">Review government ID · ${escapeHtml(application.identity_document_name)}</a>
-          <a class="secondary-button" href="/api/admin-applications/${encodeURIComponent(application.id)}/authorization-document">Review organization authorization · ${escapeHtml(application.authorization_document_name)}</a>
-          <a class="secondary-button" href="/api/admin-applications/${encodeURIComponent(application.id)}/profile-photo">Review profile photo · ${escapeHtml(application.profile_photo_name)}</a>
+          ${application.identity_document_name ? `<a class="secondary-button" href="/api/admin-applications/${encodeURIComponent(application.id)}/identity-document">Review government ID · ${escapeHtml(application.identity_document_name)}</a>` : ""}
+          ${application.authorization_document_name ? `<a class="secondary-button" href="/api/admin-applications/${encodeURIComponent(application.id)}/authorization-document">Review organization authorization · ${escapeHtml(application.authorization_document_name)}</a>` : ""}
+          ${application.profile_photo_name ? `<a class="secondary-button" href="/api/admin-applications/${encodeURIComponent(application.id)}/profile-photo">Review profile photo · ${escapeHtml(application.profile_photo_name)}</a>` : ""}
+          <p class="field-hint">File uploads are disabled; review the submitted account and organization details.</p>
         </div>${actions}
       </article>`;
     }).join("");
@@ -7448,11 +7160,10 @@ function renderEducatorOnboardingPage() {
   const applicationId = account?.educator_application_id;
   const content = status === "profile_incomplete"
     ? `<section class="panel educator-onboarding-panel">${cardHeader("Complete your educator profile")}
-        <p>All profile fields, documents, and payout details are optional. Submit whichever information or files you want administrators to review. Dashboard operations stay locked until an administrator approves your application.</p>
-        <form class="mock-form educator-profile-form" data-form="educator-profile" data-application-id="${escapeHtml(applicationId || "")}" enctype="multipart/form-data">
+        <p>Profile fields and payout details are optional. Submit the information you want administrators to review. Dashboard operations stay locked until an administrator approves your application.</p>
+        <form class="mock-form educator-profile-form" data-form="educator-profile" data-application-id="${escapeHtml(applicationId || "")}">
           <fieldset class="educator-profile-section"><legend>Profile and contact</legend><div class="mock-fields">
             <label class="mock-field"><span>Phone number (international format, optional)</span><input type="tel" name="phone" placeholder="+923001234567" pattern="\\+[1-9][0-9]{7,14}" autocomplete="tel"></label>
-            <label class="mock-field"><span>Profile image (optional)</span><input name="profilePhoto" type="file" accept=".jpg,.jpeg,.png,image/jpeg,image/png"><small>JPG or PNG; maximum 10 MB.</small></label>
             <label class="mock-field"><span>Display name</span><input name="displayName" maxlength="100"></label>
             <label class="mock-field"><span>Professional title</span><input name="professionalTitle" maxlength="120" placeholder="e.g. Mathematics Teacher"></label>
             <label class="mock-field"><span>City / region</span><input name="city" maxlength="120"></label>
@@ -7486,10 +7197,7 @@ function renderEducatorOnboardingPage() {
           <label class="mock-check educator-confirmation"><input type="checkbox" name="referencesConsent" value="true"><span>I have permission to share the reference contact details entered above.</span></label></fieldset>
           <fieldset class="educator-profile-section"><legend>Identity verification</legend><div class="mock-fields">
             <label class="mock-field"><span>National ID / NIC number</span><input name="nationalId" maxlength="32" autocomplete="off"></label>
-            <label class="mock-field"><span>Educator ID / registration document (optional)</span><input name="educatorIdDocument" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"><small>PDF, JPG, or PNG; maximum 10 MB.</small></label>
-            <label class="mock-field"><span>Qualification document (optional)</span><input name="qualificationDocument" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"><small>PDF, JPG, or PNG; maximum 10 MB.</small></label>
-            <label class="mock-field"><span>National ID document (optional)</span><input name="identityDocument" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"><small>PDF, JPG, or PNG; maximum 10 MB.</small></label>
-            <label class="mock-field"><span>Background-check document (optional)</span><input name="backgroundCheckDocument" type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"><small>Only provide if applicable; PDF, JPG, or PNG, maximum 10 MB.</small></label>
+            <p class="field-hint">Document uploads are not available. Enter relevant qualification and identity details above.</p>
           </div></fieldset>
           <fieldset class="educator-profile-section"><legend>Bank / payout details</legend><p class="field-hint">Authorized admins can view these details to verify and process educator payments. National ID and payout details are encrypted in storage.</p><div class="mock-fields">
             <label class="mock-field"><span>Account holder name</span><input name="accountHolderName" maxlength="120" autocomplete="name"></label>
@@ -7501,8 +7209,8 @@ function renderEducatorOnboardingPage() {
             <label class="mock-field"><span>Payout currency</span><select name="payoutCurrency"><option value="">Choose currency</option><option>PKR</option><option>USD</option><option>GBP</option><option>EUR</option><option>AED</option><option>CAD</option><option>AUD</option></select></label>
           </div></fieldset>
           <label class="mock-check educator-confirmation"><input type="checkbox" name="payoutConsent" value="true"><span>I authorize EduPilot and its authorized administrators to view and use these details for manual educator payouts.</span></label>
-          <label class="mock-check educator-confirmation"><input type="checkbox" name="detailsConfirmed" value="true"><span>I confirm that the information and documents above are accurate and belong to me.</span></label>
-          <p class="demo-disclaimer">Documents are submitted for administrator review and are not independently verified. Bank and identity data are restricted to authorized admins; do not use this local app with real financial details unless the device and database are secured.</p>
+          <label class="mock-check educator-confirmation"><input type="checkbox" name="detailsConfirmed" value="true"><span>I confirm that the information above is accurate and belongs to me.</span></label>
+          <p class="demo-disclaimer">Bank and identity data are restricted to authorized admins; do not use this local app with real financial details unless the device and database are secured.</p>
           <p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Submit for administrator review</button>
         </form></section>`
     : status === "pending_phone_verification"
@@ -7600,8 +7308,7 @@ function renderSchoolworkItem(item, role) {
     || (Date.now() >= new Date(item.starts_at).getTime() && Date.now() <= new Date(item.due_at).getTime());
   const learnerAction = canSubmit && examOpen
     ? `<form class="mock-form schoolwork-submit-form" data-form="schoolwork-submit" data-item-id="${escapeHtml(item.id)}">
-        <label class="mock-field"><span>Written response</span><textarea name="responseText" rows="3" maxlength="20000" placeholder="Write your response, or attach a file"></textarea></label>
-        <label class="mock-field"><span>Attach files · up to 5 files, 10 MB each</span><input name="files" type="file" multiple></label>
+        <label class="mock-field"><span>Written response</span><textarea name="responseText" rows="3" maxlength="20000" placeholder="Write your response"></textarea></label>
         <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">${submitted ? "Resubmit revised work" : "Submit work"}</button></div>
       </form>`
     : canSubmit && !examOpen
@@ -7673,8 +7380,8 @@ function renderSchoolworkReport(rows, role) {
 async function renderContentIntakePage(route) {
   const app = document.querySelector("#app");
   const title = route === "content-ingestion" ? "Content intake" : "Content review queue";
-  const subtitle = "CLAMAV-SCANNED UPLOADS · HUMAN RIGHTS REVIEW · NOT AUTO-PUBLISHED";
-  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading scanned content records…</p></section>', title, subtitle);
+  const subtitle = "HISTORICAL CONTENT RECORDS · HUMAN REVIEW · NO NEW FILE SUBMISSIONS";
+  app.innerHTML = renderShell('<section class="panel"><p role="status">Loading content review records…</p></section>', title, subtitle);
   try {
     const data = await edupilotApi.request("/api/content-intake");
     const items = data.items || [];
@@ -7684,19 +7391,10 @@ async function renderContentIntakePage(route) {
         ? `<label class="mock-field"><span>Reviewer note</span><input id="content-review-note-${escapeHtml(item.id)}" maxlength="1000" placeholder="Rights, quality, and alignment notes"></label>
           <div class="spec-record-actions"><button class="secondary-button" type="button" data-action="review-content-intake" data-item-id="${escapeHtml(item.id)}" data-decision="approve">Approve for internal use</button><button class="secondary-button" type="button" data-action="review-content-intake" data-item-id="${escapeHtml(item.id)}" data-decision="revision">Request revision</button><button class="secondary-button" type="button" data-action="review-content-intake" data-item-id="${escapeHtml(item.id)}" data-decision="reject">Reject</button></div>`
         : "";
-      return `<article class="panel"><div class="section-heading"><h3>${escapeHtml(item.chapter_edition)}</h3><span class="status-chip ${demoStatusClass(item.status)}">${escapeHtml(item.status.replaceAll("_", " "))}</span></div><p>${escapeHtml(details)}</p><p class="report-copy">Malware scan: ${escapeHtml(item.scan_status)} · Submitted by ${escapeHtml(item.creator_name)} · ${new Date(item.created_at).toLocaleString()}${item.reviewer_name ? ` · Reviewed by ${escapeHtml(item.reviewer_name)}` : ""}${item.reviewer_note ? ` · Note: ${escapeHtml(item.reviewer_note)}` : ""}</p><a class="secondary-button" href="/api/content-intake/${encodeURIComponent(item.id)}/file">Download scanned file</a>${controls}</article>`;
+      return `<article class="panel"><div class="section-heading"><h3>${escapeHtml(item.chapter_edition)}</h3><span class="status-chip ${demoStatusClass(item.status)}">${escapeHtml(item.status.replaceAll("_", " "))}</span></div><p>${escapeHtml(details)}</p><p class="report-copy">Submitted by ${escapeHtml(item.creator_name)} · ${new Date(item.created_at).toLocaleString()}${item.reviewer_name ? ` · Reviewed by ${escapeHtml(item.reviewer_name)}` : ""}${item.reviewer_note ? ` · Note: ${escapeHtml(item.reviewer_note)}` : ""}</p><a class="secondary-button" href="/api/content-intake/${encodeURIComponent(item.id)}/file">View previously stored file</a>${controls}</article>`;
     }).join("");
-    const intakeForm = route === "content-ingestion"
-      ? `<section class="panel"><h2>Submit a licensed learning resource</h2><p>Files are scanned by the local ClamAV service before they are stored. Clean files enter a human review queue and are not published or embedded automatically.</p><form class="mock-form" data-form="content-intake"><div class="mock-fields">
-          <label class="mock-field"><span>Resource file · PDF, DOC/DOCX, RTF, or TXT · 10 MB maximum</span><input name="file" type="file" accept=".pdf,.doc,.docx,.rtf,.txt" required></label>
-          <label class="mock-field"><span>Board or curriculum</span><input name="board" maxlength="100" required></label>
-          <label class="mock-field"><span>Grade</span><input name="grade" maxlength="40" required></label>
-          <label class="mock-field"><span>Subject</span><input name="subject" maxlength="100" required></label>
-          <label class="mock-field"><span>Chapter and edition</span><input name="chapterEdition" maxlength="160" required></label>
-          <label class="mock-field"><span>License or permission reference</span><textarea name="licenseReference" rows="3" maxlength="1000" required></textarea></label>
-        </div><div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Scan and queue for review</button></div></form></section>`
-      : "";
-    const content = `<div class="sample-banner">${icon("shield")}<span>Only files with a clean ClamAV scan enter this queue. Virus scanning does not verify copyright, curriculum alignment, accuracy, or safety. Approval permits internal review only; publishing remains a separate action.</span></div>
+    const intakeForm = "";
+    const content = `<div class="sample-banner">${icon("shield")}<span>New file submissions are disabled. Existing records and their review/download history remain available.</span></div>
       ${intakeForm}<section class="panel"><h2>${route === "content-ingestion" ? "Submitted content" : "Review content"}</h2><div class="spec-record-list">${rows || '<p class="empty-state">No content has been submitted in this tenant.</p>'}</div></section>`;
     if (window.location.hash.slice(1) !== route) return;
     app.innerHTML = renderShell(content, title, subtitle);
@@ -7945,28 +7643,15 @@ async function renderAcademyOperationsPage(route) {
           <ul>${subjects}</ul>
           ${entry.syllabus_url ? `<p><a href="${escapeHtml(entry.syllabus_url)}" target="_blank" rel="noopener noreferrer">Open syllabus source ↗</a></p>` : ""}
           ${entry.source_url ? `<p><a href="${escapeHtml(entry.source_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(entry.source_label || "Open official source")} ↗</a></p>` : ""}
-          ${entry.source_upload_id ? `<p><a href="/api/academy/curricula/${encodeURIComponent(entry.id)}/source" target="_blank" rel="noopener noreferrer">Download scanned source file ↗</a></p>` : ""}
+          ${entry.source_upload_id ? `<p><a href="/api/academy/curricula/${encodeURIComponent(entry.id)}/source" target="_blank" rel="noopener noreferrer">View previously stored source file ↗</a></p>` : ""}
           <p class="field-hint">Uploaded by ${escapeHtml(entry.author_name)}${entry.reviewer_name ? ` · reviewed by ${escapeHtml(entry.reviewer_name)}` : ""}${entry.reviewer_note ? ` · ${escapeHtml(entry.reviewer_note)}` : ""}</p>
           ${independentReviewer}</article>`;
       }).join("");
-      const curriculumImportForm = canManageCurricula ? `<section class="panel"><h2>Import curriculum and booklist data</h2>
-        <p>Upload one subject/book per row. CSV and XLSX use the same columns; text-based PDFs need a table with Subject and Book/Title columns. PDF uploads also need board, curriculum, grade, and academic year below. Uploads are malware-scanned, retained as private reviewer evidence, and all extracted records start pending independent review.</p>
-        <details><summary>CSV / XLSX columns</summary><p class="field-hint">Required: board, curriculum, grade, academicYear, subject. Optional: bookTitle, publisher, edition, isbn, medium, bookUrl, subjectUrl, syllabusUrl, sourceLabel, sourceUrl. Links must use HTTPS. Use the same syllabus/source values on rows in one grade entry.</p>
-        <pre>board,curriculum,grade,academicYear,subject,bookTitle,publisher,edition,isbn,medium,bookUrl,subjectUrl,syllabusUrl,sourceLabel,sourceUrl</pre></details>
-        <form class="mock-form" data-form="curriculum-catalog-import">
-        <label class="mock-field"><span>Board / framework · PDF metadata</span><input name="board" maxlength="120"></label>
-        <label class="mock-field"><span>Curriculum · PDF metadata</span><input name="curriculum" maxlength="160"></label>
-        <label class="mock-field"><span>Grade · PDF metadata</span><input name="grade" maxlength="60"></label>
-        <label class="mock-field"><span>Academic year · PDF metadata</span><input name="academicYear" maxlength="20"></label>
-        <label class="mock-field"><span>HTTPS source URL · PDF metadata</span><input name="sourceUrl" type="url" placeholder="https://..."></label>
-        <label class="mock-field"><span>Source label</span><input name="sourceLabel" maxlength="160"></label>
-        <label class="mock-field"><span>Syllabus URL</span><input name="syllabusUrl" type="url" placeholder="https://..."></label>
-        <label class="mock-field"><span>CSV, XLSX, or text PDF · up to 10 MB</span><input name="file" type="file" accept=".csv,.xlsx,.pdf,text/csv,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required></label>
-        <div class="mock-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">Import for independent review</button></div></form></section>` : "";
+      const curriculumImportForm = "";
       const curriculumSection = `<section class="panel"><h2>Structured curricula, subjects, and books</h2>
         <p>Approved entries appear in parent academic plans. This tenant catalog is not an official board endorsement. Verify sources and book editions before approval.</p>
         ${canManageCurricula ? '<section class="panel"><h3>Import official STBB catalog</h3><p>Fetches current book titles and medium from the official portal for ECCE/Kachi through Class XII. The portal does not identify subjects or academic years consistently; those fields will be marked accordingly. Nothing is published until reviewed.</p><p class="mock-feedback" id="stbb-sync-feedback" role="status" aria-live="polite"></p><button class="secondary-button" type="button" data-action="sync-stbb-catalog">Fetch STBB catalog for review</button></section>' : ""}
-        ${curriculumImportForm}<div class="spec-record-list">${curriculumRecords || '<p class="empty-state">No structured curriculum entries have been uploaded for this tenant.</p>'}</div></section>`;
+        ${curriculumImportForm}<div class="spec-record-list">${curriculumRecords || '<p class="empty-state">No structured curriculum entries are available for this tenant.</p>'}</div></section>`;
       const records = data.objectives.map((record) => `<article class="panel"><div class="section-heading"><div><span class="tag tag-blue">${escapeHtml(record.board)} · ${escapeHtml(record.grade)} · ${escapeHtml(record.subject)}</span><h2>${escapeHtml(record.topic || "Learning objective")}</h2></div>${academyStatusChip(record.status)}</div>
         <p>${escapeHtml(record.objective)}</p><p class="field-hint">Created by ${escapeHtml(record.author_name)}${record.reviewer_name ? ` · reviewer ${escapeHtml(record.reviewer_name)}` : ""}${record.reviewer_note ? ` · note: ${escapeHtml(record.reviewer_note)}` : ""}</p>
         ${record.status === "approved" ? '<p class="field-hint">Approved in this tenant’s review workflow; this is not an external board accreditation.</p>' : ""}
@@ -8200,15 +7885,10 @@ async function handleSchoolworkForm(form) {
       });
       showDemoToast(form.dataset.kind === "exam" ? "Exam published to enrolled learners." : "Assignment published to enrolled learners.");
     } else if (form.dataset.form === "schoolwork-submit") {
-      const files = values.getAll("files").filter((file) => file instanceof File && file.name);
-      if (files.length > 5) throw new Error("Attach no more than five files.");
-      if (!value("responseText") && !files.length) throw new Error("Enter a response or attach at least one file.");
-      const body = new FormData();
-      body.append("responseText", value("responseText"));
-      files.forEach((file) => body.append("files", file));
+      if (!value("responseText")) throw new Error("Enter a response before submitting your work.");
       await edupilotApi.request(`/api/schoolwork/${encodeURIComponent(form.dataset.itemId)}/submissions`, {
         method: "POST",
-        body,
+        body: JSON.stringify({ responseText: value("responseText") }),
       });
       showDemoToast("Your work was submitted to the assigned educator.");
     } else if (form.dataset.form === "schoolwork-review") {
@@ -8616,6 +8296,17 @@ function startLocalExamCountdown(output, expiresAt) {
 }
 
 document.addEventListener("click", async (event) => {
+  const passwordToggle = event.target.closest('[data-action="toggle-password"]');
+  if (passwordToggle) {
+    const input = passwordToggle.closest(".password-input-wrap")?.querySelector("[data-password-input]");
+    if (!input) return;
+    const showPassword = input.type === "password";
+    input.type = showPassword ? "text" : "password";
+    passwordToggle.setAttribute("aria-label", showPassword ? "Hide password" : "Show password");
+    passwordToggle.setAttribute("aria-pressed", String(showPassword));
+    passwordToggle.innerHTML = icon(showPassword ? "eyeOff" : "eye");
+    return;
+  }
   const homeSchoolAction = event.target.closest("[data-hs-action]");
   if (homeSchoolAction) {
     await handleHomeSchoolAdminAction(homeSchoolAction);
@@ -9773,20 +9464,6 @@ document.addEventListener("click", async (event) => {
     }
     return;
   }
-  if (action === "request-live-recording") {
-    try {
-      await requestLiveClassRecording(actionButton.dataset.classId || activeLiveClassId);
-    } catch (error) {
-      console.error("Unable to request lecture recording.", error);
-      showDemoToast(`Unable to request recording: ${error.message}`);
-      updateLiveRecordingStatus(`Recording request failed: ${error.message}`);
-    }
-    return;
-  }
-  if (action === "stop-live-recording") {
-    await stopLiveClassRecording();
-    return;
-  }
   if (action === "leave-live-class") {
     await leaveLiveClassRoom();
     return;
@@ -10183,7 +9860,7 @@ function handleAdvancedFeatureForm(form) {
     state.tutorSessions.unshift({
       id: `tutor-preview-${Date.now()}`, agent: value("agent"), subject: value("subject"),
       prompt: prompt.slice(0, 500), response: responseByStyle[value("style")] ?? "Review the sample lesson and ask a trusted adult for help.",
-      attachment: form.elements.attachment.files?.[0]?.name ?? "No attachment", createdAt: new Date().toLocaleString(),
+      createdAt: new Date().toLocaleString(),
     });
     return save(state, "Scripted tutor-agent preview saved; no AI or media analysis occurred.");
   }
@@ -10218,10 +9895,10 @@ function handleAdvancedFeatureForm(form) {
     state.projects.unshift({
       id: `project-${Date.now()}`, title: value("title").slice(0, 100), category: value("category"),
       goal: value("goal").slice(0, 240), skills: value("skills").slice(0, 160), rubric: value("rubric"),
-      mentor: value("mentor").slice(0, 80), attachment: form.elements.attachment.files?.[0]?.name ?? "",
+      mentor: value("mentor").slice(0, 80),
       feedback: "", status: "Draft · adult review needed",
     });
-    return save(state, "Project draft saved; attachment remains on this device.");
+    return save(state, "Project draft saved locally.");
   }
   if (formType === "advanced-project-feedback") {
     const project = state.projects.find((item) => item.id === form.dataset.projectId);
@@ -10406,39 +10083,27 @@ document.addEventListener("submit", async (event) => {
     const values = new FormData(form);
     const feedback = form.querySelector(".mock-feedback");
     const button = form.querySelector('button[type="submit"]');
-    const files = values.getAll("files").filter((file) => file instanceof File && file.name);
-    if (files.length > 5 || files.some((file) => file.size > 10 * 1024 * 1024)) {
-      if (feedback) feedback.textContent = "Attach no more than five files, each up to 10 MB.";
-      return;
-    }
     const intent = submitter?.value === "draft" ? "draft" : "submit";
     const title = familyRecordTitleFromForm(form.dataset.route, values);
     if (!title) {
       if (feedback) feedback.textContent = "Enter a title for this family record.";
       return;
     }
-    let body;
+    const body = JSON.stringify({
+      kind: form.dataset.kind,
+      learnerId: String(values.get("learnerId") || ""),
+      assignedTo: String(values.get("assignedTo") || ""),
+      title,
+      details: familyRecordDetailsFromForm(form.dataset.route, values),
+      status: intent,
+      intent,
+    });
     let url = "/api/home-school/family-records";
     if (form.dataset.form === "family-record-update") {
-      body = JSON.stringify({
-        kind: form.dataset.kind,
-        title,
-        details: familyRecordDetailsFromForm(form.dataset.route, values),
-        intent,
-      });
       url += `/${encodeURIComponent(form.dataset.recordId)}`;
-    } else {
-      body = new FormData();
-      body.append("kind", form.dataset.kind);
-      body.append("learnerId", String(values.get("learnerId") || ""));
-      body.append("assignedTo", String(values.get("assignedTo") || ""));
-      body.append("title", title);
-      body.append("details", JSON.stringify(familyRecordDetailsFromForm(form.dataset.route, values)));
-      body.append("status", intent);
-      files.forEach((file) => body.append("files", file));
     }
     if (button) button.disabled = true;
-    if (feedback) feedback.textContent = files.length ? "Scanning and uploading attachments…" : intent === "draft" ? "Saving draft…" : "Submitting for review…";
+    if (feedback) feedback.textContent = intent === "draft" ? "Saving draft…" : "Submitting for review…";
     try {
       await edupilotApi.request(url, { method: form.dataset.form === "family-record-update" ? "PATCH" : "POST", body });
       showDemoToast(intent === "draft" ? "Draft saved." : "Record submitted for review.");
@@ -10487,42 +10152,6 @@ document.addEventListener("submit", async (event) => {
       });
       showDemoToast("Reply sent.");
       await renderFamilyCollaborationPage(window.location.hash.slice(1));
-    } catch (error) {
-      if (feedback) feedback.textContent = error.message;
-      if (button) button.disabled = false;
-    }
-    return;
-  }
-  if (form.dataset.form === "curriculum-catalog-import") {
-    const feedback = form.querySelector(".mock-feedback");
-    const button = form.querySelector('button[type="submit"]');
-    if (button) button.disabled = true;
-    if (feedback) feedback.textContent = "Importing and validating curriculum rows…";
-    try {
-      const result = await edupilotApi.request("/api/academy/curricula/import", {
-        method: "POST",
-        body: new FormData(form),
-      });
-      if (feedback) feedback.textContent = result.message;
-      await renderAcademyOperationsPage("curriculum-catalog");
-    } catch (error) {
-      if (feedback) feedback.textContent = error.message;
-      if (button) button.disabled = false;
-    }
-    return;
-  }
-  if (form.dataset.form === "content-intake") {
-    const feedback = form.querySelector(".mock-feedback");
-    const button = form.querySelector('button[type="submit"]');
-    if (button) button.disabled = true;
-    if (feedback) feedback.textContent = "Uploading and scanning file…";
-    try {
-      const result = await edupilotApi.request("/api/content-intake", {
-        method: "POST",
-        body: new FormData(form),
-      });
-      if (feedback) feedback.textContent = result.message;
-      await renderContentIntakePage("content-ingestion");
     } catch (error) {
       if (feedback) feedback.textContent = error.message;
       if (button) button.disabled = false;
@@ -10807,7 +10436,7 @@ document.addEventListener("submit", async (event) => {
     try {
       const result = await edupilotApi.request(
         `/api/auth/educator-applications/${encodeURIComponent(form.dataset.applicationId)}/profile`,
-        { method: "POST", body: new FormData(form) },
+        { method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form).entries())) },
       );
       const user = currentApiUser();
       edupilotApi.setSession({
@@ -11281,7 +10910,6 @@ document.addEventListener("submit", async (event) => {
         emergencyName: value("emergencyName") || "Not provided",
         emergencyPhone: value("emergencyPhone") || "Not provided",
         preferences: value("preferences"),
-        document: values.document || "No document added",
         permissions: { tutor: formData.has("tutorAccess"), reports: formData.has("reportsAccess") },
       };
       if (!profile.name || !profile.grade || !profile.guardianName) {
@@ -11346,13 +10974,12 @@ document.addEventListener("submit", async (event) => {
         grade: value("grade"),
         chapter: value("chapter"),
         source: value("source"),
-        file: values.file,
         offline: formData.has("offline"),
         status: "Saved · metadata only",
         previewed: false,
       };
       state.materials.push(material);
-      save("Added learning material metadata", material.title, "Material preview saved; no file was uploaded.");
+      save("Added learning material metadata", material.title, "Material details saved; file attachments are disabled.");
       return;
     }
     if (flow === "create-assignment") {
@@ -11367,7 +10994,6 @@ document.addEventListener("submit", async (event) => {
         maxScore: Number(value("maxScore")),
         gradingMode: value("gradingMode"),
         latePolicy: value("latePolicy"),
-        attachment: values.attachment,
         tutorId: state.tutorAssignments.find((item) => item.profileId === learner.id && item.subject === value("subject"))?.tutorId ?? "",
         status: "Planned · demo",
         submission: null,
@@ -11387,7 +11013,6 @@ document.addEventListener("submit", async (event) => {
       const wasLate = Boolean(assignment.dueDate && assignment.dueDate < today);
       assignment.submission = {
         response: value("response"),
-        file: values.submissionFile,
         submittedAt: new Date().toISOString(),
         resubmissionRequestedAt: "",
       };
@@ -11399,9 +11024,9 @@ document.addEventListener("submit", async (event) => {
         awardDemoReward(learning, `assignment-${assignment.id}-submitted`, 20, 5, "assignmentComplete");
         writeLearningDemoState(learning);
       }
-      if (feedback) feedback.textContent = "Submission details saved locally; no file was uploaded.";
+      if (feedback) feedback.textContent = "Submission details saved locally; file attachments are disabled.";
       render();
-      showDemoToast("Submission details saved locally; no file was uploaded.");
+      showDemoToast("Submission details saved locally; file attachments are disabled.");
       return;
     }
     if (flow === "grade-assignment") {
@@ -11555,12 +11180,12 @@ document.addEventListener("submit", async (event) => {
         format: value("format"),
         subject: value("subject"),
         grade: value("grade"),
-        access: values.file || "Preview only · no file attached",
+        access: "Preview only · no file attached",
         source: value("source"),
         bookmarked: false,
       };
       state.resources.push(resource);
-      save("Added library resource metadata", resource.title, "Library entry added; no resource file was uploaded.");
+      save("Added library resource metadata", resource.title, "Library entry added; file attachments are disabled.");
       return;
     }
     if (flow === "add-development-activity") {
@@ -11645,7 +11270,6 @@ document.addEventListener("submit", async (event) => {
         subject: value("subject"),
         topic: value("topic"),
         difficulty: value("difficulty"),
-        inputFile: values.inputFile,
         output: templates[value("mode")] ?? "Template preview unavailable.",
         createdAt: new Date().toLocaleString(),
       };
@@ -11677,103 +11301,6 @@ document.addEventListener("submit", async (event) => {
       };
       state.roleEntries.push(roleEntry);
       save("Added role access preview", `${roleEntry.name} · ${roleEntry.role}`, "Role label saved; no access was granted.");
-      return;
-    }
-    if (flow === "record-recovery-request") {
-      const recoveryFile = formData.get("recoveryFile");
-      if (!(recoveryFile instanceof File) || !recoveryFile.name || recoveryFile.size > 2_000_000) {
-        if (feedback) feedback.textContent = "Select a JSON backup smaller than 2 MB.";
-        return;
-      }
-      const reader = new FileReader();
-      reader.onerror = () => {
-        if (feedback) feedback.textContent = "The selected backup could not be read.";
-        console.error("Unable to read selected demo backup.", reader.error);
-      };
-      reader.onload = () => {
-        let backup;
-        try {
-          backup = JSON.parse(String(reader.result ?? ""));
-        } catch (error) {
-          if (feedback) feedback.textContent = "This is not valid JSON. No demo records were changed.";
-          console.warn("Rejected malformed demo backup JSON.", error);
-          return;
-        }
-        const isRecord = (item) => item && typeof item === "object" && !Array.isArray(item);
-        const valid = isRecord(backup)
-          && backup.format === "edupilot-demo-backup"
-          && backup.version === 1
-          && isRecord(backup.homeschoolOperations)
-          && Array.isArray(backup.homeschoolOperations.profiles)
-          && Array.isArray(backup.homeschoolOperations.calendar)
-          && Array.isArray(backup.homeschoolOperations.assignments)
-          && Array.isArray(backup.homeschoolOperations.exams)
-          && isRecord(backup.homeschoolWorkflow)
-          && Array.isArray(backup.homeschoolWorkflow.blocks)
-          && isRecord(backup.studentLearning)
-          && Array.isArray(backup.studentLearning.learningEvidence)
-          && Array.isArray(backup.studentLearning.planItems)
-          && isRecord(backup.advancedFeatures)
-          && Array.isArray(backup.advancedFeatures.assessmentRuns)
-          && Array.isArray(backup.advancedFeatures.projects)
-          && isRecord(backup.publicSite)
-          && isRecord(backup.publicSite.content)
-          && Array.isArray(backup.publicSite.inquiries)
-          && isRecord(backup.academyActions)
-          && Array.isArray(backup.academyWorkflow);
-        if (!valid) {
-          if (feedback) feedback.textContent = "This backup is not a supported EduPilot demo export. No records were changed.";
-          return;
-        }
-        const restoredValues = {
-          edupilotHomeOperations: backup.homeschoolOperations,
-          edupilotHomeschool: backup.homeschoolWorkflow,
-          edupilotLearningDemo: backup.studentLearning,
-          edupilotAdvancedFeatures: backup.advancedFeatures,
-          edupilotPublicSite: backup.publicSite,
-          edupilotAcademyActions: backup.academyActions,
-          edupilotAcademyWorkflow: backup.academyWorkflow,
-        };
-        const previousValues = Object.fromEntries(Object.keys(restoredValues).map((key) => [key, sessionStorage.getItem(key)]));
-        try {
-          Object.entries(restoredValues).forEach(([key, value]) => sessionStorage.setItem(key, JSON.stringify(value)));
-          Object.entries(restoredValues).forEach(([key, value]) => {
-            if (persistentStateKeys.has(key)) writePersistentSessionState(key, JSON.stringify(value));
-          });
-        } catch (error) {
-          try {
-            Object.entries(previousValues).forEach(([key, value]) => {
-              if (value === null) sessionStorage.removeItem(key);
-              else sessionStorage.setItem(key, value);
-            });
-          } catch (rollbackError) {
-            console.error("Unable to roll back a failed demo backup restore.", rollbackError);
-          }
-          if (feedback) feedback.textContent = "The backup could not be restored because browser storage rejected the data.";
-          console.error("Unable to restore demo backup to account state.", error);
-          return;
-        }
-        const restored = readHomeOperationsState();
-        const recovery = {
-          id: homeOperationsId("recovery"),
-          filename: recoveryFile.name,
-          size: recoveryFile.size,
-          note: value("recoveryNote"),
-          date: new Date().toLocaleString(),
-          status: "Restored · local demo",
-        };
-        restored.recoveryEvents.unshift(recovery);
-        homeOperationsAudit(restored, "Restored demo backup", recovery.filename);
-        writeHomeOperationsState(restored);
-        writeHomeschoolState(readHomeschoolState());
-        writeLearningDemoState(readLearningDemoState());
-        writeAdvancedFeatureState(readAdvancedFeatureState());
-        writePublicSiteState(readPublicSiteState());
-        if (feedback) feedback.textContent = "Validated backup restored to this account. Demo records remain illustrative.";
-        render();
-        showDemoToast("Supported account backup restored.");
-      };
-      reader.readAsText(recoveryFile);
       return;
     }
     if (feedback) feedback.textContent = "This demo workflow is not available.";
@@ -12080,29 +11607,6 @@ document.addEventListener("submit", async (event) => {
     }
     return;
   }
-  if (form.dataset.form === "local-upload") {
-    const values = new FormData(form);
-    const file = values.get("file");
-    const feedback = form.querySelector(".mock-feedback");
-    if (!(file instanceof File) || !file.name) {
-      if (feedback) feedback.textContent = "Choose a file.";
-      return;
-    }
-    try {
-      const data = await edupilotApi.request("/api/upload", {
-        method: "POST",
-        body: (() => {
-          const formData = new FormData();
-          formData.append("file", file);
-          return formData;
-        })(),
-      });
-      if (feedback) feedback.textContent = `Uploaded locally: ${data.upload.original_name}`;
-    } catch (error) {
-      if (feedback) feedback.textContent = error.message;
-    }
-    return;
-  }
   if (form.dataset.form === "mock-screen") {
     const route = window.location.hash.slice(1);
     const feedback = form.querySelector(".mock-feedback");
@@ -12112,18 +11616,7 @@ document.addEventListener("submit", async (event) => {
     if (feedback) feedback.textContent = "Saving to PostgreSQL…";
     try {
       for (const [key, value] of new FormData(form).entries()) {
-        if (typeof File !== "undefined" && value instanceof File) {
-          if (!value.name) continue;
-          const uploadForm = new FormData();
-          uploadForm.append("file", value);
-          const uploaded = await edupilotApi.request("/api/upload", { method: "POST", body: uploadForm });
-          values[key] = {
-            uploadId: uploaded.upload.id,
-            fileName: uploaded.upload.original_name,
-            sizeBytes: uploaded.upload.size_bytes,
-            scanStatus: uploaded.upload.scan_status,
-          };
-        } else if (String(value).trim()) {
+        if (String(value).trim()) {
           values[key] = String(value).trim().slice(0, 2000);
         }
       }
@@ -12149,11 +11642,11 @@ document.addEventListener("submit", async (event) => {
     const button = form.querySelector('button[type="submit"]');
     const feedback = form.querySelector(".form-feedback");
     if (button) button.disabled = true;
-    if (feedback) feedback.textContent = "Scanning your profile photo and sending the email verification code…";
+    if (feedback) feedback.textContent = "Sending the email verification code…";
     try {
       const application = await edupilotApi.request("/api/auth/super-admin-bootstrap", {
         method: "POST",
-        body: new FormData(form),
+        body: JSON.stringify(Object.fromEntries(new FormData(form).entries())),
       });
       renderSuperAdminBootstrapVerificationStep(form, application);
     } catch (error) {
@@ -12166,11 +11659,11 @@ document.addEventListener("submit", async (event) => {
     const button = form.querySelector('button[type="submit"]');
     const feedback = form.querySelector(".form-feedback");
     if (button) button.disabled = true;
-    if (feedback) feedback.textContent = "Submitting documents for malware scanning…";
+    if (feedback) feedback.textContent = "Submitting your admin application…";
     try {
       const application = await edupilotApi.request("/api/auth/admin-applications", {
         method: "POST",
-        body: new FormData(form),
+        body: JSON.stringify(Object.fromEntries(new FormData(form).entries())),
       });
       renderAdminApplicationVerificationStep(form, application);
     } catch (error) {
@@ -12352,11 +11845,6 @@ document.addEventListener("change", (event) => {
   }
   if (event.target.matches("[data-course-filters] select")) applyCourseCatalogFilters();
   if (event.target.matches('form[data-form="mock-screen"] select')) applySpecRecordFilters(event.target.form);
-  if (event.target.matches('.mock-field input[type="file"]')) {
-    const label = event.target.closest(".mock-field");
-    const hint = label?.querySelector(".field-hint");
-    if (hint) hint.textContent = event.target.files?.[0]?.name ?? "No file selected. Files are not uploaded.";
-  }
 });
 
 let activeLiveStroke = null;

@@ -1714,6 +1714,46 @@ textarea:focus-visible {
   font-weight: 400;
 }
 
+.password-input-wrap {
+  position: relative;
+  display: block;
+}
+
+.password-input-wrap input {
+  padding-right: 52px;
+}
+
+.password-toggle {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  display: grid;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted, #65758a);
+  cursor: pointer;
+  transform: translateY(-50%);
+}
+
+.password-toggle:hover {
+  background: var(--surface-muted, #eef3f9);
+  color: var(--blue);
+}
+
+.password-toggle:focus-visible {
+  outline: 3px solid var(--color-focus-ring);
+}
+
+.password-toggle .icon {
+  width: 19px;
+  height: 19px;
+}
+
 .auth-form select {
   width: 100%;
   height: 52px;

@@ -13,7 +13,6 @@ const { WebSocketServer, WebSocket } = require("ws");
 const { createPool: createHomeSchoolPool } = require("./homeschool-service/database");
 const { GoogleCalendarSync } = require("./homeschool-service/google-calendar");
 const { createHomeSchoolSuperAdminRouter } = require("./homeschool-service/super-admin-router");
-const multer = require("multer");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 const { generateSecret, generateSync, verifySync, generateURI } = require("otplib");
@@ -22,7 +21,6 @@ const nodemailer = require("nodemailer");
 const { isPlannerDate, isPlannerDateTime } = require("./planner-validation");
 const { normalizeRubricCriteria, sumRubricScores } = require("./academy-validation");
 const { normalizeHomeFamilyDetails } = require("./home-family-validation");
-const { normalizeCurriculumUpload } = require("./curriculum-file-import");
 const { fetchStbbCurriculumDrafts } = require("./stbb-curriculum-sync");
 const { normalizeAdminApplicationInput } = require("./admin-application-validation");
 const { normalizeSuperAdminBootstrapInput } = require("./super-admin-bootstrap-validation");
@@ -33,7 +31,6 @@ const {
   studentRewardChallengeDefinitions,
   studentRewardRuleDefaults,
 } = require("./student-rewards-validation");
-const { scanUploadedFiles } = require("./clamav");
 const { sendSms } = require("./sms");
 const {
   listBackups,
@@ -201,7 +198,6 @@ const homeSchoolGoogleCalendar = homeSchoolPool
 
 fs.mkdirSync(uploadDirectory, { recursive: true });
 fs.mkdirSync(liveRecordingDirectory, { recursive: true });
-const upload = multer({ dest: uploadDirectory, limits: { fileSize: 10 * 1024 * 1024 } });
 const app = express();
 app.use(express.json({
   limit: "2mb",
@@ -1291,7 +1287,7 @@ CREATE TABLE IF NOT EXISTS super_admin_bootstrap_applications (
   profile_photo_original_name TEXT NOT NULL,
   profile_photo_mime_type TEXT NOT NULL,
   profile_photo_size_bytes INTEGER NOT NULL,
-  profile_photo_scan_status TEXT NOT NULL CHECK (profile_photo_scan_status='clean'),
+  profile_photo_scan_status TEXT NOT NULL CHECK (profile_photo_scan_status IN ('clean','unscanned')),
   code_hash TEXT NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
@@ -1479,6 +1475,23 @@ async function ensureDatabaseAndSchema({ createDatabase = !isProduction } = {}) 
     ALTER TABLE exam_attempts ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
     ALTER TABLE exam_attempts ADD COLUMN IF NOT EXISTS submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
     ALTER TABLE tutor_messages ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'legacy';
+    ALTER TABLE super_admin_bootstrap_applications
+      DROP CONSTRAINT IF EXISTS super_admin_bootstrap_applications_profile_photo_scan_status_check;
+    ALTER TABLE super_admin_bootstrap_applications
+      DROP CONSTRAINT IF EXISTS super_admin_bootstrap_photo_scan_status_check;
+    ALTER TABLE super_admin_bootstrap_applications
+      ADD CONSTRAINT super_admin_bootstrap_photo_scan_status_check
+      CHECK (profile_photo_scan_status IN ('clean','unscanned'));
+    ALTER TABLE super_admin_bootstrap_applications
+      ALTER COLUMN profile_photo_stored_name DROP NOT NULL,
+      ALTER COLUMN profile_photo_original_name DROP NOT NULL,
+      ALTER COLUMN profile_photo_mime_type DROP NOT NULL,
+      ALTER COLUMN profile_photo_size_bytes DROP NOT NULL,
+      ALTER COLUMN profile_photo_scan_status DROP NOT NULL;
+    ALTER TABLE admin_applications
+      ALTER COLUMN profile_photo_upload_id DROP NOT NULL,
+      ALTER COLUMN identity_document_upload_id DROP NOT NULL,
+      ALTER COLUMN authorization_document_upload_id DROP NOT NULL;
   `);
   await seedPublicCurriculumReferences();
   await pool.query(
@@ -2213,24 +2226,6 @@ function createEducatorOtp() {
   return crypto.randomInt(0, 1000000).toString().padStart(6, "0");
 }
 
-function isAcceptedEducatorDocument(file) {
-  if (!file) return false;
-  const extension = path.extname(file.originalname).toLowerCase();
-  const header = fs.readFileSync(file.path).subarray(0, 8);
-  return (extension === ".pdf" && file.mimetype === "application/pdf"
-      && header.subarray(0, 5).toString() === "%PDF-")
-    || (extension === ".png" && file.mimetype === "image/png"
-      && header.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
-    || ([".jpg", ".jpeg"].includes(extension) && file.mimetype === "image/jpeg"
-      && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff);
-}
-
-function safeUploadedOriginalName(file) {
-  return path.basename(String(file.originalname || "").replaceAll("\\", "/"))
-    .replace(/[\u0000-\u001f\u007f"]/g, "")
-    .slice(0, 180) || "student-document";
-}
-
 async function deliverEducatorOtp(application, channel, code, accountType = "educator") {
   const destination = channel === "email" ? application.email : application.phone_e164;
   const message = `Your EduPilot ${channel === "email" ? "email" : "phone"} verification code is ${code}. It expires in 10 minutes.`;
@@ -2655,11 +2650,7 @@ app.get("/api/auth/admin-onboarding/status", async (req, res) => {
   res.json({ mode: result.rowCount ? "application" : "bootstrap" });
 });
 
-app.post("/api/auth/super-admin-bootstrap", upload.single("profilePhoto"), scanUploadedFiles, async (req, res) => {
-  const profilePhoto = req.file;
-  const discardPhoto = () => {
-    if (profilePhoto) fs.rmSync(profilePhoto.path, { force: true });
-  };
+app.post("/api/auth/super-admin-bootstrap", async (req, res) => {
   const input = normalizeSuperAdminBootstrapInput({
     name: req.body.name,
     email: req.body.email,
@@ -2667,17 +2658,9 @@ app.post("/api/auth/super-admin-bootstrap", upload.single("profilePhoto"), scanU
     termsAccepted: req.body.termsAccepted === "true",
   });
   if (!input) {
-    discardPhoto();
     return res.status(400).json({
       error: "Enter your name, a valid email, a password with at least 12 characters (72 UTF-8 bytes maximum), and accept the Terms and Privacy Policy.",
     });
-  }
-  if (!profilePhoto
-      || !["image/jpeg", "image/png"].includes(profilePhoto.mimetype)
-      || ![".jpg", ".jpeg", ".png"].includes(path.extname(profilePhoto.originalname).toLowerCase())
-      || !isAcceptedEducatorDocument(profilePhoto)) {
-    discardPhoto();
-    return res.status(400).json({ error: "Upload a valid JPG or PNG profile photo." });
   }
 
   let superAdmin;
@@ -2690,19 +2673,15 @@ app.post("/api/auth/super-admin-bootstrap", upload.single("profilePhoto"), scanU
       pool.query("SELECT id,email FROM super_admin_bootstrap_applications WHERE email=$1", [input.email]),
     ]);
   } catch (error) {
-    discardPhoto();
     throw error;
   }
   if (superAdmin.rowCount) {
-    discardPhoto();
     return res.status(409).json({ error: "The first Super Admin is already registered. Use the reviewed admin application instead." });
   }
   if (existingUser.rowCount) {
-    discardPhoto();
     return res.status(409).json({ error: "An account with this email already exists." });
   }
   if (pending.rowCount) {
-    discardPhoto();
     return res.json({
       applicationId: pending.rows[0].id,
       email: pending.rows[0].email,
@@ -2718,20 +2697,16 @@ app.post("/api/auth/super-admin-bootstrap", upload.single("profilePhoto"), scanU
     const passwordHash = await bcrypt.hash(input.password, 12);
     const created = await pool.query(
       `INSERT INTO super_admin_bootstrap_applications(
-         id,name,email,password_hash,profile_photo_stored_name,profile_photo_original_name,
-         profile_photo_mime_type,profile_photo_size_bytes,profile_photo_scan_status,
-         code_hash,expires_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW()+INTERVAL '10 minutes')
+         id,name,email,password_hash,code_hash,expires_at
+       ) VALUES ($1,$2,$3,$4,$5,NOW()+INTERVAL '10 minutes')
        ON CONFLICT(email) DO NOTHING
        RETURNING id,email`,
       [
-        applicationId,input.name,input.email,passwordHash,profilePhoto.filename,
-        profilePhoto.originalname,profilePhoto.mimetype,profilePhoto.size,profilePhoto.scanStatus,
+        applicationId,input.name,input.email,passwordHash,
         hashEducatorOtp(applicationId, "email", emailCode),
       ],
     );
     if (!created.rowCount) {
-      discardPhoto();
       const current = await pool.query(
         "SELECT id,email FROM super_admin_bootstrap_applications WHERE email=$1",
         [input.email],
@@ -2748,7 +2723,6 @@ app.post("/api/auth/super-admin-bootstrap", upload.single("profilePhoto"), scanU
       return res.status(409).json({ error: "The first Super Admin has just been registered. Reload and request standard admin access." });
     }
   } catch (error) {
-    discardPhoto();
     throw error;
   }
 
@@ -2856,7 +2830,6 @@ app.post("/api/auth/super-admin-bootstrap/:applicationId/verify", async (req, re
     if (superAdmin.rowCount) {
       await client.query("DELETE FROM super_admin_bootstrap_applications WHERE id=$1", [applicationId]);
       await client.query("COMMIT");
-      await fs.promises.rm(path.join(uploadDirectory, application.profile_photo_stored_name), { force: true });
       return res.status(409).json({ error: "The first Super Admin has already been registered. Use the reviewed admin application instead." });
     }
     const record = application;
@@ -2882,7 +2855,6 @@ app.post("/api/auth/super-admin-bootstrap/:applicationId/verify", async (req, re
     if (existingUser.rowCount) {
       await client.query("DELETE FROM super_admin_bootstrap_applications WHERE id=$1", [applicationId]);
       await client.query("COMMIT");
-      await fs.promises.rm(path.join(uploadDirectory, application.profile_photo_stored_name), { force: true });
       return res.status(409).json({ error: "An account with this email was created before verification. Start again with another email." });
     }
     const createdUser = await client.query(
@@ -2895,20 +2867,6 @@ app.post("/api/auth/super-admin-bootstrap/:applicationId/verify", async (req, re
       [application.name, application.email, application.password_hash],
     );
     user = createdUser.rows[0];
-    const profilePhotoUpload = await client.query(
-      `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-      [
-        user.id, user.tenant_id, application.profile_photo_original_name,
-        application.profile_photo_stored_name, application.profile_photo_mime_type,
-        application.profile_photo_size_bytes, application.profile_photo_scan_status,
-      ],
-    );
-    user.profile_photo_upload_id = profilePhotoUpload.rows[0].id;
-    await client.query(
-      "UPDATE users SET profile_photo_upload_id=$1 WHERE id=$2",
-      [user.profile_photo_upload_id, user.id],
-    );
     await client.query(
       "INSERT INTO tenant_memberships(tenant_id,user_id,role) VALUES ($1,$2,'system')",
       [user.tenant_id, user.id],
@@ -2932,17 +2890,7 @@ app.post("/api/auth/super-admin-bootstrap/:applicationId/verify", async (req, re
   return sendAuthenticatedSession(req, res, user);
 });
 
-app.post("/api/auth/admin-applications", upload.fields([
-  { name: "profilePhoto", maxCount: 1 },
-  { name: "identityDocument", maxCount: 1 },
-  { name: "authorizationDocument", maxCount: 1 },
-]), scanUploadedFiles, async (req, res) => {
-  const filesByName = req.files || {};
-  const profilePhoto = filesByName.profilePhoto?.[0];
-  const identityDocument = filesByName.identityDocument?.[0];
-  const authorizationDocument = filesByName.authorizationDocument?.[0];
-  const files = [profilePhoto, identityDocument, authorizationDocument].filter(Boolean);
-  const discardFiles = () => files.forEach((file) => fs.rmSync(file.path, { force: true }));
+app.post("/api/auth/admin-applications", async (req, res) => {
   const input = normalizeAdminApplicationInput({
     name: req.body.name,
     email: req.body.email,
@@ -2951,34 +2899,11 @@ app.post("/api/auth/admin-applications", upload.fields([
     termsAccepted: req.body.termsAccepted === "true",
   });
   if (!input) {
-    discardFiles();
     return res.status(400).json({
       error: "Enter your name, valid email, password with at least 12 characters (72 UTF-8 bytes maximum), organization, and accept the Terms and Privacy Policy.",
     });
   }
   const { name, email, password, organizationName } = input;
-  if (!profilePhoto || !identityDocument || !authorizationDocument) {
-    discardFiles();
-    return res.status(400).json({ error: "Upload a profile photo, government ID, and organization authorization document." });
-  }
-  let validFiles = false;
-  try {
-    const validPhoto = ["image/jpeg", "image/png"].includes(profilePhoto.mimetype)
-      && [".jpg", ".jpeg", ".png"].includes(path.extname(profilePhoto.originalname).toLowerCase())
-      && isAcceptedEducatorDocument(profilePhoto);
-    validFiles = validPhoto
-      && isAcceptedEducatorDocument(identityDocument)
-      && isAcceptedEducatorDocument(authorizationDocument);
-  } catch (error) {
-    discardFiles();
-    throw error;
-  }
-  if (!validFiles) {
-    discardFiles();
-    return res.status(400).json({
-      error: "Use a valid JPG or PNG profile photo and PDF, JPG, or PNG files for both documents.",
-    });
-  }
 
   let existing;
   try {
@@ -2989,11 +2914,9 @@ app.post("/api/auth/admin-applications", upload.fields([
       [email],
     );
   } catch (error) {
-    discardFiles();
     throw error;
   }
   if (existing.rowCount) {
-    discardFiles();
     const pending = existing.rows[0];
     if (pending.role === "admin" && pending.status === "pending_verification" && pending.application_id) {
       return res.json({
@@ -3024,11 +2947,9 @@ app.post("/api/auth/admin-applications", upload.fields([
        LIMIT 1`,
     );
   } catch (error) {
-    discardFiles();
     throw error;
   }
   if (!reviewer.rowCount) {
-    discardFiles();
     return res.status(503).json({ error: "Admin applications are unavailable until the Super Admin account is provisioned." });
   }
 
@@ -3049,23 +2970,12 @@ app.post("/api/auth/admin-applications", upload.fields([
       [name, email, passwordHash],
     );
     user = createdUser.rows[0];
-    const saveUpload = async (file) => {
-      const result = await client.query(
-        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-         VALUES ($1,1,$2,$3,$4,$5,$6) RETURNING id`,
-        [user.id, file.originalname, file.filename, file.mimetype, file.size, file.scanStatus],
-      );
-      return result.rows[0].id;
-    };
-    const profilePhotoUploadId = await saveUpload(profilePhoto);
-    const identityDocumentUploadId = await saveUpload(identityDocument);
-    const authorizationDocumentUploadId = await saveUpload(authorizationDocument);
     await client.query(
       `INSERT INTO admin_applications(
          id,user_id,organization_name,profile_photo_upload_id,
          identity_document_upload_id,authorization_document_upload_id
-       ) VALUES ($1,$2,$3,$4,$5,$6)`,
-      [applicationId, user.id, organizationName, profilePhotoUploadId, identityDocumentUploadId, authorizationDocumentUploadId],
+       ) VALUES ($1,$2,$3,NULL,NULL,NULL)`,
+      [applicationId, user.id, organizationName],
     );
     await client.query(
       `INSERT INTO admin_application_verification_codes(application_id,code_hash,expires_at)
@@ -3075,7 +2985,6 @@ app.post("/api/auth/admin-applications", upload.fields([
     await client.query("COMMIT");
     transactionStarted = false;
   } catch (error) {
-    discardFiles();
     if (client && transactionStarted) await client.query("ROLLBACK");
     if (error.code === "23505") return res.status(409).json({ error: "An account with this email already exists." });
     throw error;
@@ -3263,9 +3172,9 @@ app.get("/api/admin-applications", authenticate, requireRole("system"), requireR
               authorization.original_name AS authorization_document_name
        FROM admin_applications a
        JOIN users u ON u.id=a.user_id
-       JOIN uploads photo ON photo.id=a.profile_photo_upload_id AND photo.scan_status='clean'
-       JOIN uploads identity ON identity.id=a.identity_document_upload_id AND identity.scan_status='clean'
-       JOIN uploads authorization ON authorization.id=a.authorization_document_upload_id AND authorization.scan_status='clean'
+       LEFT JOIN uploads photo ON photo.id=a.profile_photo_upload_id AND photo.scan_status IN ('clean','unscanned')
+       LEFT JOIN uploads identity ON identity.id=a.identity_document_upload_id AND identity.scan_status='clean'
+       LEFT JOIN uploads authorization ON authorization.id=a.authorization_document_upload_id AND authorization.scan_status='clean'
        WHERE a.status<>'pending_verification'
        ORDER BY CASE WHEN a.status='pending_review' THEN 0 ELSE 1 END,a.created_at DESC
        LIMIT 200`,
@@ -3377,10 +3286,13 @@ app.patch("/api/admin-applications/:applicationId", authenticate, requireRole("s
 async function downloadAdminApplicationDocument(req, res, next, uploadColumn) {
   if (req.user.role !== "system") return res.status(403).json({ error: "Super Admin access required." });
   if (!isUuid(req.params.applicationId)) return res.status(400).json({ error: "Invalid admin application." });
+  const scanStatusFilter = uploadColumn === "profile_photo_upload_id"
+    ? "IN ('clean','unscanned')"
+    : "= 'clean'";
   const result = await pool.query(
     `SELECT f.stored_name,f.original_name
      FROM admin_applications a JOIN uploads f ON f.id=a.${uploadColumn}
-     WHERE a.id=$1 AND f.scan_status='clean'`,
+     WHERE a.id=$1 AND f.scan_status ${scanStatusFilter}`,
     [req.params.applicationId],
   );
   if (!result.rowCount) return res.status(404).json({ error: "Admin application document not found." });
@@ -3676,25 +3588,9 @@ app.get("/api/auth/educator-applications/:applicationId/status", async (req, res
   });
 });
 
-app.post("/api/auth/educator-applications/:applicationId/profile", authenticate, upload.fields([
-  { name: "profilePhoto", maxCount: 1 },
-  { name: "educatorIdDocument", maxCount: 1 },
-  { name: "qualificationDocument", maxCount: 1 },
-  { name: "identityDocument", maxCount: 1 },
-  { name: "backgroundCheckDocument", maxCount: 1 },
-]), async (req, res) => {
+app.post("/api/auth/educator-applications/:applicationId/profile", authenticate, async (req, res) => {
   const applicationId = String(req.params.applicationId || "");
-  const filesByName = req.files || {};
-  const profilePhoto = filesByName.profilePhoto?.[0];
-  const educatorIdDocument = filesByName.educatorIdDocument?.[0];
-  const qualificationDocument = filesByName.qualificationDocument?.[0];
-  const identityDocument = filesByName.identityDocument?.[0];
-  const backgroundCheckDocument = filesByName.backgroundCheckDocument?.[0];
-  const files = [profilePhoto, educatorIdDocument, qualificationDocument, identityDocument, backgroundCheckDocument].filter(Boolean);
-  const invalid = (status, message) => {
-    for (const file of files) fs.rmSync(file.path, { force: true });
-    return res.status(status).json({ error: message });
-  };
+  const invalid = (status, message) => res.status(status).json({ error: message });
   const phone = String(req.body.phone || "").trim();
   const registrationId = String(req.body.registrationId || "").trim().toUpperCase();
   const qualification = String(req.body.qualification || "").trim();
@@ -3772,24 +3668,6 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
       || !textFieldsAreValid || !sensitiveFieldsAreValid) {
     return invalid(400, "Check the format or length of the optional profile details.");
   }
-  let documentsAreValid;
-  try {
-    documentsAreValid = (!educatorIdDocument || isAcceptedEducatorDocument(educatorIdDocument))
-      && (!qualificationDocument || isAcceptedEducatorDocument(qualificationDocument))
-      && (!identityDocument || isAcceptedEducatorDocument(identityDocument))
-      && (!backgroundCheckDocument || isAcceptedEducatorDocument(backgroundCheckDocument))
-      && (!profilePhoto || (
-        ["image/jpeg", "image/png"].includes(profilePhoto.mimetype)
-        && [".jpg", ".jpeg", ".png"].includes(path.extname(profilePhoto.originalname).toLowerCase())
-        && isAcceptedEducatorDocument(profilePhoto)
-      ));
-  } catch (error) {
-    for (const file of files) fs.rmSync(file.path, { force: true });
-    throw error;
-  }
-  if (!documentsAreValid) {
-    return invalid(400, "Uploaded documents must be valid PDF, JPG, or PNG files.");
-  }
   let ownedApplication;
   try {
     ownedApplication = await pool.query(
@@ -3797,7 +3675,6 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
       [applicationId, req.user.id],
     );
   } catch (error) {
-    for (const file of files) fs.rmSync(file.path, { force: true });
     throw error;
   }
   if (!ownedApplication.rowCount) return invalid(409, "This application is no longer waiting for profile details.");
@@ -3812,7 +3689,6 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
         [phone, registrationId, req.user.id],
       );
     } catch (error) {
-      for (const file of files) fs.rmSync(file.path, { force: true });
       throw error;
     }
     if (duplicates.rowCount) return invalid(409, "That phone number or educator registration ID is already in use.");
@@ -3848,32 +3724,17 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
       await client.query("ROLLBACK");
       return invalid(409, "This application is no longer waiting for profile details.");
     }
-    const saveUpload = async (file) => {
-      if (!file) return null;
-      const result = await client.query(
-        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes)
-         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-        [req.user.id, req.user.tenant_id, file.originalname, file.filename, file.mimetype, file.size],
-      );
-      return result.rows[0].id;
-    };
-    const profilePhotoUploadId = await saveUpload(profilePhoto);
-    const educatorIdUploadId = await saveUpload(educatorIdDocument);
-    const qualificationUploadId = await saveUpload(qualificationDocument);
-    const nationalIdUploadId = await saveUpload(identityDocument);
-    const backgroundCheckUploadId = await saveUpload(backgroundCheckDocument);
     const savedApplication = await client.query(
       `UPDATE educator_applications SET teacher_registration_id=$1,qualification=$2,institution=$3,
-         subject_specialization=$4,experience_years=$5,profile_photo_upload_id=$6,educator_id_upload_id=$7,
-         qualification_upload_id=$8,identity_document_upload_id=$9,background_check_upload_id=$10,
-         professional_profile=$11::jsonb,sensitive_details_encrypted=$12,
-         profile_submitted_at=NOW(),profile_confirmed_at=CASE WHEN $13::boolean THEN NOW() ELSE NULL END,
+         subject_specialization=$4,experience_years=$5,profile_photo_upload_id=NULL,educator_id_upload_id=NULL,
+         qualification_upload_id=NULL,identity_document_upload_id=NULL,background_check_upload_id=NULL,
+         professional_profile=$6::jsonb,sensitive_details_encrypted=$7,
+         profile_submitted_at=NOW(),profile_confirmed_at=CASE WHEN $8::boolean THEN NOW() ELSE NULL END,
          status='pending_review',updated_at=NOW()
-       WHERE id=$14 AND user_id=$15
+       WHERE id=$9 AND user_id=$10
        RETURNING id,tenant_id`,
       [registrationId || null, qualification || null, institution || null, subject || null,
-        experienceYearsInput ? experienceYears : null, profilePhotoUploadId, educatorIdUploadId,
-        qualificationUploadId, nationalIdUploadId, backgroundCheckUploadId,
+        experienceYearsInput ? experienceYears : null,
         JSON.stringify(professionalProfile), encryptedSensitiveDetails,
         req.body.detailsConfirmed === "true", applicationId, req.user.id],
     );
@@ -3896,7 +3757,6 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
-    for (const file of files) fs.rmSync(file.path, { force: true });
     if (error.code === "23505") return res.status(409).json({ error: "That phone number or educator registration ID is already in use." });
     throw error;
   } finally {
@@ -3912,7 +3772,7 @@ app.post("/api/auth/educator-applications/:applicationId/profile", authenticate,
   res.status(201).json({
     applicationId,
     status: "pending_review",
-    message: "Your profile and selected documents have been submitted for administrator review.",
+    message: "Your profile details have been submitted for administrator review.",
   });
 });
 
@@ -4121,7 +3981,7 @@ app.get("/api/account-applications", authenticate, requireRole("admin", "system"
        guardian.name AS guardian_name,guardian.email AS guardian_email,
        EXISTS (
          SELECT 1 FROM uploads photo
-         WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status='clean'
+         WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status IN ('clean','unscanned')
        ) AS has_profile_photo,
        COALESCE((
          SELECT json_agg(json_build_object(
@@ -4155,7 +4015,7 @@ app.get("/api/account-applications/:applicationId/student-profile-photo", authen
     `SELECT up.stored_name,up.mime_type
      FROM family_account_applications a
      JOIN users u ON u.id=a.user_id AND u.profile_photo_upload_id IS NOT NULL
-     JOIN uploads up ON up.id=u.profile_photo_upload_id AND up.scan_status='clean'
+     JOIN uploads up ON up.id=u.profile_photo_upload_id AND up.scan_status IN ('clean','unscanned')
      WHERE a.id=$1 AND a.role='student'
        AND ($2='system' OR a.tenant_id=$3)`,
     [req.params.applicationId, req.user.role, req.user.tenant_id],
@@ -4937,20 +4797,6 @@ const homeFamilyRecordKinds = new Set([
   "profile", "academic_plan", "material", "reward", "library", "portfolio_activity", "tutor_request",
   "competition_entry", "experiential_project",
 ]);
-const homeFamilyAttachmentExtensions = new Set([
-  ".pdf", ".csv", ".xls", ".xlsx", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp3", ".wav", ".ogg", ".mp4", ".webm",
-  ".doc", ".docx", ".txt",
-]);
-
-async function removeHomeFamilyTemporaryFiles(files) {
-  await Promise.all(files.map(async (file) => {
-    try {
-      await fs.promises.rm(file.path, { force: true });
-    } catch (error) {
-      console.error("Unable to remove a rejected family-workspace upload.", error);
-    }
-  }));
-}
 
 async function canReadHomeFamilyRecord(req, recordId, client = pool, lock = false) {
   const result = await client.query(
@@ -5149,10 +4995,7 @@ app.post(
   "/api/home-school/family-records",
   authenticate,
   requireRole("parent", "student", "teacher", "tutor"),
-  upload.array("files", 5),
-  scanUploadedFiles,
   async (req, res) => {
-    const files = Array.isArray(req.files) ? req.files : [];
     const kind = String(req.body.kind || "");
     const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
     const learnerId = Number(req.body.learnerId);
@@ -5161,14 +5004,12 @@ app.post(
     try {
       inputDetails = typeof req.body.details === "string" ? JSON.parse(req.body.details) : req.body.details;
     } catch {
-      await removeHomeFamilyTemporaryFiles(files);
       return res.status(400).json({ error: "Family record details must be valid JSON." });
     }
     const details = normalizeHomeFamilyDetails(kind, inputDetails);
     const assignedTo = req.body.assignedTo === undefined || req.body.assignedTo === ""
       ? null
       : Number(req.body.assignedTo);
-    const validFiles = files.every((file) => homeFamilyAttachmentExtensions.has(path.extname(file.originalname).toLowerCase()));
     if (!homeFamilyRecordKinds.has(kind)
         || (req.user.role === "student" && !["competition_entry", "experiential_project"].includes(kind))
         || !title || title.length > 180
@@ -5176,10 +5017,8 @@ app.post(
         || Buffer.byteLength(JSON.stringify(details), "utf8") > 10000
         || (assignedTo !== null && (!Number.isInteger(assignedTo) || assignedTo < 1))
         || (["teacher", "tutor"].includes(req.user.role) && assignedTo !== null && assignedTo !== req.user.id)
-        || (req.user.role === "student" && assignedTo === null)
-        || !validFiles) {
-      await removeHomeFamilyTemporaryFiles(files);
-      return res.status(400).json({ error: "Provide a supported record, linked learner, valid details, and only supported attachment files." });
+        || (req.user.role === "student" && assignedTo === null)) {
+      return res.status(400).json({ error: "Provide a supported record, linked learner, and valid details." });
     }
     const id = crypto.randomUUID();
     const client = await pool.connect();
@@ -5223,7 +5062,6 @@ app.post(
         );
       if (!familyLink.rowCount) {
         await client.query("ROLLBACK");
-        await removeHomeFamilyTemporaryFiles(files);
         return res.status(404).json({ error: "Choose an approved learner currently linked to your family or educator account." });
       }
       guardianId = familyLink.rows[0].guardian_id;
@@ -5242,7 +5080,6 @@ app.post(
         );
         if (!eligible.rowCount) {
           await client.query("ROLLBACK");
-          await removeHomeFamilyTemporaryFiles(files);
           return res.status(400).json({ error: "Choose a currently assigned educator for this learner." });
         }
       }
@@ -5254,20 +5091,6 @@ app.post(
         [id, req.user.tenant_id, guardianId, learnerId, req.user.id, effectiveAssignedTo,
           kind, title, JSON.stringify(details), status],
       );
-      const uploadRows = [];
-      for (const file of files) {
-        const originalName = path.basename(String(file.originalname).replaceAll("\\", "/")).slice(0, 255);
-        const uploadResult = await client.query(
-          `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-           VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id,original_name,size_bytes,mime_type`,
-          [req.user.id, req.user.tenant_id, originalName, file.filename, file.mimetype, file.size, file.scanStatus],
-        );
-        await client.query(
-          "INSERT INTO home_school_family_record_files(record_id,upload_id) VALUES ($1,$2)",
-          [id, uploadResult.rows[0].id],
-        );
-        uploadRows.push(uploadResult.rows[0]);
-      }
       const notifications = await client.query(
         `INSERT INTO notifications(user_id,title,body)
          SELECT DISTINCT targets.user_id,$3,$4
@@ -5292,10 +5115,9 @@ app.post(
           effectiveAssignedTo, req.user.id, status],
       );
       await client.query("COMMIT");
-      created = { record: record.rows[0], files: uploadRows, notifications: notifications.rows };
+      created = { record: record.rows[0], notifications: notifications.rows };
     } catch (error) {
       await client.query("ROLLBACK");
-      await removeHomeFamilyTemporaryFiles(files);
       throw error;
     } finally {
       client.release();
@@ -5303,13 +5125,12 @@ app.post(
     await audit(req, `home_school.family_record.${kind}.create`, "home_school_family_record", id, {
       learnerId,
       assignedTo: effectiveAssignedTo,
-      attachmentCount: created.files.length,
     });
     for (const notification of created.notifications) {
       broadcast({ type: "notification", userId: notification.user_id, notification });
     }
     broadcast({ type: "home-family-record-updated", tenantId: req.user.tenant_id });
-    res.status(201).json({ record: created.record, files: created.files });
+    res.status(201).json({ record: created.record, files: [] });
   },
 );
 
@@ -5718,7 +5539,7 @@ async function getGlobalStudentLeaderboard(db, currentUserId = null) {
               ),0)::bigint AS weekly_xp,
               EXISTS (
                 SELECT 1 FROM uploads photo
-                WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status='clean'
+                WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status IN ('clean','unscanned')
               ) AS has_photo,
               ROW_NUMBER() OVER (ORDER BY a.xp DESC,u.id)::integer AS position
        FROM student_reward_accounts a
@@ -6097,7 +5918,7 @@ app.get("/api/family/leaderboard-consent", authenticate, requireRole("parent"), 
             COALESCE(a.leaderboard_display_name,'') AS display_name,
             EXISTS (
               SELECT 1 FROM uploads photo
-              WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status='clean'
+              WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status IN ('clean','unscanned')
             ) AS has_profile_photo
      FROM family_links f
      JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id AND u.role='student'
@@ -6750,79 +6571,6 @@ app.get("/api/live/classes/:classId/resources/:kind", authenticate, requireRole(
   res.json({ content: result.rows[0]?.content ?? {}, updatedAt: result.rows[0]?.updated_at ?? null });
 });
 
-app.post("/api/live/classes/:classId/recordings", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
-  const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
-  if (!liveClass || !liveClass.is_teacher || liveClass.status !== "live") {
-    return res.status(404).json({ error: "Only the teacher of a live class can start a recording." });
-  }
-  const connectedUserIds = [...new Set([...clients.values()]
-    .filter((session) => session.liveRooms?.has(liveClass.id))
-    .map((session) => session.user.id))];
-  if (!connectedUserIds.includes(req.user.id)) {
-    return res.status(409).json({ error: "Join the classroom before requesting recording consent." });
-  }
-  const recordingId = crypto.randomUUID();
-  const client = await pool.connect();
-  let status = "awaiting_consent";
-  try {
-    await client.query("BEGIN");
-    const lockedClass = await client.query(
-      "SELECT id,status,teacher_id FROM live_classes WHERE id=$1 AND tenant_id=$2 FOR UPDATE",
-      [liveClass.id, req.user.tenant_id],
-    );
-    if (!lockedClass.rowCount || lockedClass.rows[0].status !== "live"
-        || lockedClass.rows[0].teacher_id !== req.user.id) {
-      await client.query("ROLLBACK");
-      return res.status(409).json({ error: "This class is no longer available for recording." });
-    }
-    const activeRecording = await client.query(
-      "SELECT 1 FROM live_class_recordings WHERE class_id=$1 AND status IN ('awaiting_consent','recording')",
-      [liveClass.id],
-    );
-    if (activeRecording.rowCount) {
-      await client.query("ROLLBACK");
-      return res.status(409).json({ error: "A recording or consent request is already active for this class." });
-    }
-    await client.query(
-      `INSERT INTO live_class_recordings(id,tenant_id,class_id,created_by,status,started_at)
-       VALUES ($1,$2,$3,$4,'awaiting_consent',NULL)`,
-      [recordingId, req.user.tenant_id, liveClass.id, req.user.id],
-    );
-    for (const userId of connectedUserIds) {
-      const teacherConsent = userId === req.user.id;
-      await client.query(
-        `INSERT INTO live_class_recording_consents(recording_id,user_id,consent,responded_at)
-         VALUES ($1,$2,$3,CASE WHEN $3::boolean THEN NOW() ELSE NULL END)`,
-        [recordingId, userId, teacherConsent ? true : null],
-      );
-    }
-    const consentCount = await client.query(
-      "SELECT COUNT(*) FILTER (WHERE consent IS NULL) AS pending FROM live_class_recording_consents WHERE recording_id=$1",
-      [recordingId],
-    );
-    if (Number(consentCount.rows[0].pending) === 0) {
-      status = "recording";
-      await client.query(
-        "UPDATE live_class_recordings SET status='recording',started_at=NOW(),updated_at=NOW() WHERE id=$1",
-        [recordingId],
-      );
-    }
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    if (error.code === "23505") return res.status(409).json({ error: "A recording or consent request is already active for this class." });
-    throw error;
-  } finally {
-    client.release();
-  }
-  await audit(req, "live_class_recording.request", "live_class_recording", recordingId, { participantCount: connectedUserIds.length });
-  const event = status === "recording"
-    ? { type: "live-class-recording-approved", classId: liveClass.id, recordingId, requestedBy: req.user.id }
-    : { type: "live-class-recording-consent-request", classId: liveClass.id, recordingId, requestedBy: req.user.id };
-  broadcastLiveClass(liveClass.id, event);
-  res.status(201).json({ recording: { id: recordingId, status } });
-});
-
 app.get("/api/live/classes/:classId/recordings", authenticate, requireRole("student", "parent", "teacher", "tutor"), async (req, res) => {
   const liveClass = await findAccessibleLiveClass(req.params.classId, req.user);
   if (!liveClass) return res.status(404).json({ error: "Class not found or you are not invited." });
@@ -6835,121 +6583,6 @@ app.get("/api/live/classes/:classId/recordings", authenticate, requireRole("stud
     [liveClass.id, req.user.tenant_id],
   );
   res.json({ recordings: result.rows });
-});
-
-app.post("/api/live/classes/:classId/recordings/:recordingId/chunks", authenticate, requireRole("teacher", "tutor"),
-  express.raw({ type: ["video/webm", "video/mp4"], limit: "2mb" }), async (req, res) => {
-    const classId = String(req.params.classId);
-    const recordingId = String(req.params.recordingId);
-    if (!isUuid(classId) || !isUuid(recordingId) || !Buffer.isBuffer(req.body) || req.body.length === 0) {
-      return res.status(400).json({ error: "A non-empty WebM or MP4 recording chunk is required." });
-    }
-    const mimeType = String(req.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
-    const extension = mimeType === "video/webm" ? "webm" : mimeType === "video/mp4" ? "mp4" : null;
-    if (!extension) return res.status(415).json({ error: "Only WebM and MP4 recording chunks are supported." });
-    const client = await pool.connect();
-    let filePath = "";
-    try {
-      await client.query("BEGIN");
-      const result = await client.query(
-        `SELECT r.id,r.status,r.stored_name,r.mime_type,r.size_bytes
-         FROM live_class_recordings r
-         JOIN live_classes c ON c.id=r.class_id AND c.tenant_id=r.tenant_id
-         WHERE r.id=$1 AND r.class_id=$2 AND r.tenant_id=$3
-           AND r.created_by=$4 AND c.teacher_id=$4
-         FOR UPDATE OF r`,
-        [recordingId, classId, req.user.tenant_id, req.user.id],
-      );
-      if (!result.rowCount || result.rows[0].status !== "recording") {
-        await client.query("ROLLBACK");
-        return res.status(404).json({ error: "Active recording not found." });
-      }
-      const recording = result.rows[0];
-      const currentSize = Number(recording.size_bytes);
-      if (currentSize + req.body.length > liveRecordingMaxBytes) {
-        await client.query("ROLLBACK");
-        return res.status(413).json({ error: "This recording has reached the 2 GB storage limit." });
-      }
-      if (recording.mime_type && recording.mime_type !== mimeType) {
-        await client.query("ROLLBACK");
-        return res.status(415).json({ error: "The recording format changed during upload." });
-      }
-      const storedName = recording.stored_name || `${recordingId}.${extension}`;
-      filePath = path.join(liveRecordingDirectory, storedName);
-      await fs.promises.appendFile(filePath, req.body, { mode: 0o600 });
-      await client.query(
-        `UPDATE live_class_recordings
-         SET stored_name=$1,mime_type=$2,size_bytes=size_bytes+$3,updated_at=NOW()
-         WHERE id=$4`,
-        [storedName, mimeType, req.body.length, recordingId],
-      );
-      await client.query("COMMIT");
-      res.json({ saved: true, bytesReceived: req.body.length });
-    } catch (error) {
-      await client.query("ROLLBACK");
-      if (filePath) {
-        try {
-          await fs.promises.unlink(filePath);
-        } catch (cleanupError) {
-          if (cleanupError.code !== "ENOENT") console.error("Unable to remove a failed recording chunk.", cleanupError.message);
-        }
-        await pool.query(
-          "UPDATE live_class_recordings SET status='failed',ended_at=NOW(),updated_at=NOW() WHERE id=$1 AND status='recording'",
-          [recordingId],
-        );
-      }
-      throw error;
-    } finally {
-      client.release();
-    }
-  });
-
-app.post("/api/live/classes/:classId/recordings/:recordingId/finish", authenticate, requireRole("teacher", "tutor"), async (req, res) => {
-  const result = await pool.query(
-    `SELECT r.id,r.stored_name,r.size_bytes,r.status
-     FROM live_class_recordings r
-     JOIN live_classes c ON c.id=r.class_id AND c.tenant_id=r.tenant_id
-     WHERE r.id=$1 AND r.class_id=$2 AND r.tenant_id=$3
-       AND r.created_by=$4 AND c.teacher_id=$4`,
-    [req.params.recordingId, req.params.classId, req.user.tenant_id, req.user.id],
-  );
-  if (!result.rowCount || result.rows[0].status !== "recording") {
-    return res.status(404).json({ error: "Active recording not found." });
-  }
-  const recording = result.rows[0];
-  if (!recording.stored_name || Number(recording.size_bytes) === 0) {
-    await pool.query(
-      "UPDATE live_class_recordings SET status='failed',ended_at=NOW(),updated_at=NOW() WHERE id=$1",
-      [recording.id],
-    );
-    return res.status(409).json({ error: "No video data was saved for this recording." });
-  }
-  const filePath = path.join(liveRecordingDirectory, recording.stored_name);
-  let fileStats;
-  try {
-    fileStats = await fs.promises.stat(filePath);
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-    await pool.query(
-      "UPDATE live_class_recordings SET status='failed',ended_at=NOW(),updated_at=NOW() WHERE id=$1",
-      [recording.id],
-    );
-    return res.status(500).json({ error: "The recording file could not be found on server storage." });
-  }
-  const finalStatus = req.body?.interrupted === true ? "interrupted" : "ready";
-  const finished = await pool.query(
-    `UPDATE live_class_recordings SET status=$1,size_bytes=$2,ended_at=NOW(),updated_at=NOW()
-     WHERE id=$3 AND status='recording'
-     RETURNING id,status,size_bytes,started_at,ended_at`,
-    [finalStatus, fileStats.size, recording.id],
-  );
-  if (!finished.rowCount) return res.status(409).json({ error: "This recording was already closed." });
-  await audit(req, "live_class_recording.finish", "live_class_recording", recording.id, { sizeBytes: fileStats.size });
-  broadcastLiveClass(req.params.classId, {
-    type: "live-class-recording-finished", classId: req.params.classId,
-    recordingId: recording.id, status: finished.rows[0].status,
-  });
-  res.json({ recording: finished.rows[0] });
 });
 
 app.get("/api/live/classes/:classId/recordings/:recordingId/file", authenticate, requireRole("student", "parent", "teacher", "tutor"), async (req, res, next) => {
@@ -7874,28 +7507,11 @@ app.get("/api/academy/curricula/catalog", authenticate, requireRole("parent", "s
   res.json({ curricula: result.rows });
 });
 
-async function saveCurriculumDrafts(req, curricula, file = null) {
+async function saveCurriculumDrafts(req, curricula) {
   const client = await pool.connect();
   const saved = [];
-  let sourceUploadId = null;
   try {
     await client.query("BEGIN");
-    if (file) {
-      const extension = path.extname(path.basename(String(file.originalname).replaceAll("\\", "/"))).toLowerCase();
-      const mimeTypes = {
-        ".csv": "text/csv",
-        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        ".pdf": "application/pdf",
-      };
-      const originalName = path.basename(String(file.originalname).replaceAll("\\", "/"))
-        .replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 180) || `curriculum${extension}`;
-      const uploadResult = await client.query(
-        `INSERT INTO uploads (user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-         VALUES ($1,$2,$3,$4,$5,$6,'clean') RETURNING id`,
-        [req.user.id, req.user.tenant_id, originalName, file.filename, mimeTypes[extension], file.size],
-      );
-      sourceUploadId = uploadResult.rows[0].id;
-    }
     for (const curriculum of curricula) {
       const result = await client.query(
         `INSERT INTO curriculum_catalog_entries
@@ -7912,7 +7528,7 @@ async function saveCurriculumDrafts(req, curricula, file = null) {
          RETURNING id,status`,
         [crypto.randomUUID(), req.user.tenant_id, curriculum.board, curriculum.curriculum,
           curriculum.grade, curriculum.academicYear, JSON.stringify(curriculum.subjects),
-          curriculum.syllabusUrl, curriculum.sourceLabel, curriculum.sourceUrl, sourceUploadId, req.user.id],
+          curriculum.syllabusUrl, curriculum.sourceLabel, curriculum.sourceUrl, null, req.user.id],
       );
       if (!result.rowCount) {
         const error = new Error("A matching curriculum entry belongs to another author in this tenant.");
@@ -7922,7 +7538,7 @@ async function saveCurriculumDrafts(req, curricula, file = null) {
       saved.push(result.rows[0]);
     }
     await client.query("COMMIT");
-    return { saved, sourceUploadId };
+    return { saved };
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -7947,50 +7563,6 @@ app.get("/api/academy/curricula/:curriculumId/source", authenticate, requireRole
     if (error && !res.headersSent) next(error);
   });
 });
-
-app.post(
-  "/api/academy/curricula/import",
-  authenticate,
-  requireRole("content", "admin", "system"),
-  upload.single("file"),
-  scanUploadedFiles,
-  async (req, res) => {
-    const file = req.file;
-    if (!file) return res.status(400).json({ error: "Choose a curriculum CSV, XLSX, or PDF file to import." });
-    const extension = path.extname(path.basename(String(file.originalname).replaceAll("\\", "/"))).toLowerCase();
-    let retained = false;
-    try {
-      const metadata = Object.fromEntries(
-        ["board", "curriculum", "grade", "academicYear", "syllabusUrl", "sourceLabel", "sourceUrl"]
-          .map((field) => [field, typeof req.body[field] === "string" ? req.body[field].trim() : ""]),
-      );
-      const parsed = await normalizeCurriculumUpload(await fs.promises.readFile(file.path), extension, metadata);
-      const result = await saveCurriculumDrafts(req, parsed.curricula, file);
-      retained = true;
-      await audit(req, "academy.curriculum_catalog.import", "curriculum_catalog_entry", null, {
-        entryCount: result.saved.length,
-        subjectCount: parsed.curricula.reduce((total, item) => total + item.subjects.length, 0),
-        format: parsed.format,
-        sourceUploadId: result.sourceUploadId,
-      });
-      broadcast({ type: "academy-curriculum-catalog-updated", tenantId: req.user.tenant_id });
-      res.status(201).json({
-        curricula: result.saved,
-        message: `${result.saved.length} curriculum-grade entries saved for independent review. The malware-scanned source file is retained for authorized reviewers; entries are not visible to families until approved.`,
-      });
-    } catch (error) {
-      if (error.code === "CURRICULUM_IMPORT_CONFLICT") {
-        return res.status(409).json({ error: error.message });
-      }
-      if (error.name === "CurriculumImportError") {
-        return res.status(400).json({ error: error.message });
-      }
-      throw error;
-    } finally {
-      if (!retained) await fs.promises.rm(file.path, { force: true });
-    }
-  },
-);
 
 app.post(
   "/api/academy/curricula/sync-stbb",
@@ -9497,17 +9069,13 @@ app.post(
     if (!isLearningUuid(req.params.itemId)) return res.status(400).json({ error: "A valid schoolwork item ID is required." });
     next();
   },
-  upload.array("files", 5),
-  scanUploadedFiles,
   async (req, res) => {
-    const files = req.files || [];
     const responseText = typeof req.body.responseText === "string" ? req.body.responseText.trim() : "";
     let client;
     let inTransaction = false;
-    let keepFiles = false;
     try {
-      if (responseText.length > 20000 || (!responseText && !files.length)) {
-        return res.status(400).json({ error: "Enter a response of up to 20,000 characters or attach at least one file." });
+      if (!responseText || responseText.length > 20000) {
+        return res.status(400).json({ error: "Enter a response of up to 20,000 characters." });
       }
       client = await pool.connect();
       await client.query("BEGIN");
@@ -9550,19 +9118,6 @@ app.post(
          VALUES ($1,$2,$3,$4,$5)`,
         [submissionId, item.id, req.user.id, submissionNumber, responseText],
       );
-      for (const file of files) {
-        const uploadResult = await client.query(
-          `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-           VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-          [req.user.id, req.user.tenant_id,
-            path.basename(String(file.originalname).replaceAll("\\", "/")).slice(0, 255),
-            file.filename, file.mimetype, file.size, file.scanStatus],
-        );
-        await client.query(
-          "INSERT INTO schoolwork_submission_files(submission_id,upload_id) VALUES ($1,$2)",
-          [submissionId, uploadResult.rows[0].id],
-        );
-      }
       const notifications = await client.query(
         `INSERT INTO notifications(user_id,title,body)
          SELECT DISTINCT staff.staff_user_id,$2,$3
@@ -9574,7 +9129,6 @@ app.post(
       );
       await client.query("COMMIT");
       inTransaction = false;
-      keepFiles = true;
       await audit(req, "schoolwork.submission.create", "schoolwork_item", item.id, { submissionId, submissionNumber });
       for (const notification of notifications.rows) {
         broadcast({ type: "notification", userId: notification.user_id, notification });
@@ -9586,15 +9140,6 @@ app.post(
       throw error;
     } finally {
       if (client) client.release();
-      if (!keepFiles) {
-        await Promise.all(files.map(async (file) => {
-          try {
-            await fs.promises.unlink(file.path);
-          } catch (error) {
-            if (error.code !== "ENOENT") console.error("Unable to remove an unlinked schoolwork upload.", error);
-          }
-        }));
-      }
     }
   },
 );
@@ -10611,41 +10156,14 @@ app.get("/api/family/learners", authenticate, requireRole("parent"), async (req,
   });
 });
 
-app.post("/api/family/learners", authenticate, requireRole("parent"), upload.fields([
-  { name: "profilePhoto", maxCount: 1 },
-  { name: "certificateFiles", maxCount: 5 },
-]), scanUploadedFiles, async (req, res) => {
+app.post("/api/family/learners", authenticate, requireRole("parent"), async (req, res) => {
   const name = String(req.body.name || "").trim();
   const email = String(req.body.email || "").trim().toLowerCase();
   const password = String(req.body.password || "");
   const relationship = String(req.body.relationship || "");
-  const uploaded = Object.values(req.files || {}).flat();
-  const profilePhoto = req.files?.profilePhoto?.[0];
-  const certificateFiles = req.files?.certificateFiles || [];
-  const discardUploads = () => uploaded.forEach((file) => fs.rmSync(file.path, { force: true }));
   let profile = normalizeStudentProfile(req.body);
   const curriculumEntryId = String(req.body.curriculumEntryId || "").trim();
-  const certificateTitle = String(req.body.certificateTitle || "").trim();
-  const certificateIssuer = String(req.body.certificateIssuer || "").trim();
-  const issueDate = String(req.body.certificateIssueDate || "").trim();
-  let validPhoto;
-  let validCertificates;
-  try {
-    validPhoto = !profilePhoto || (
-      ["image/jpeg", "image/png"].includes(profilePhoto.mimetype)
-      && [".jpg", ".jpeg", ".png"].includes(path.extname(profilePhoto.originalname).toLowerCase())
-      && isAcceptedEducatorDocument(profilePhoto)
-    );
-    validCertificates = certificateFiles.every((file) => (
-      ["application/pdf", "image/jpeg", "image/png"].includes(file.mimetype)
-      && isAcceptedEducatorDocument(file)
-    ));
-  } catch (error) {
-    discardUploads();
-    throw error;
-  }
   if (curriculumEntryId) {
-    try {
       const curriculum = isUuid(curriculumEntryId)
         ? await pool.query(
           `SELECT id,board,curriculum,grade,academic_year,subjects
@@ -10677,21 +10195,13 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), upload.fie
           profile.academicProfile.source = "approved-catalog";
         }
       }
-    } catch (error) {
-      discardUploads();
-      throw error;
-    }
   }
   if (!name || name.length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
       || email.length > 254 || password.length < 8
       || !["Parent", "Legal guardian", "Caregiver"].includes(relationship)
-      || req.body.guardianConsent !== "true" || !profile || !validPhoto || !validCertificates
-      || certificateTitle.length > 120 || certificateIssuer.length > 120
-      || (!certificateFiles.length && (certificateTitle || certificateIssuer || issueDate))
-      || (issueDate && !normalizeDateOfBirth(issueDate))) {
-    discardUploads();
+      || req.body.guardianConsent !== "true" || !profile) {
     return res.status(400).json({
-      error: "Enter valid learner, date-of-birth, education, and account details. Confirm guardian authorization; use a valid JPG/PNG photo and PDF/JPG/PNG certificate.",
+      error: "Enter valid learner, date-of-birth, education, and account details, and confirm guardian authorization.",
     });
   }
   let existing;
@@ -10703,14 +10213,12 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), upload.fie
       [email],
     );
   } catch (error) {
-    discardUploads();
     throw error;
   }
   if (existing.rowCount) {
     const pending = existing.rows[0];
     if (pending.role === "student" && pending.status === "pending_verification"
         && Number(pending.guardian_id) === req.user.id && pending.application_id) {
-      discardUploads();
       return res.json({
         applicationId: pending.application_id,
         status: pending.status,
@@ -10720,7 +10228,6 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), upload.fie
         message: "Student email verification is already pending. Re-enter the details to continue the same application.",
       });
     }
-    discardUploads();
     return res.status(409).json({ error: "An account with this email already exists." });
   }
   const applicationId = crypto.randomUUID();
@@ -10729,10 +10236,8 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), upload.fie
   try {
     client = await pool.connect();
   } catch (error) {
-    discardUploads();
     throw error;
   }
-  let committed = false;
   try {
     await client.query("BEGIN");
     const passwordHash = await bcrypt.hash(password, 10);
@@ -10745,28 +10250,10 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), upload.fie
     const storedProfile = {
       dateOfBirth: profile.dateOfBirth,
       academicProfile: profile.academicProfile,
-      hasProfilePhoto: Boolean(profilePhoto),
+      hasProfilePhoto: false,
       leaderboardDisplayName: profile.leaderboardOptIn ? profile.leaderboardDisplayName : "",
       leaderboardConsentVersion: profile.leaderboardOptIn ? 1 : null,
     };
-    if (profilePhoto) {
-      const photoUpload = await client.query(
-        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-         VALUES ($1,$2,$3,$4,$5,$6,'clean') RETURNING id`,
-        [
-          req.user.id,
-          req.user.tenant_id,
-          safeUploadedOriginalName(profilePhoto),
-          profilePhoto.filename,
-          profilePhoto.mimetype,
-          profilePhoto.size,
-        ],
-      );
-      await client.query("UPDATE users SET profile_photo_upload_id=$1 WHERE id=$2", [
-        photoUpload.rows[0].id,
-        learner.rows[0].id,
-      ]);
-    }
     await client.query(
       "INSERT INTO tenant_memberships(tenant_id,user_id,role) VALUES ($1,$2,'student')",
       [req.user.tenant_id, learner.rows[0].id],
@@ -10785,38 +10272,6 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), upload.fie
         JSON.stringify(storedProfile),
       ],
     );
-    for (const [index, certificateFile] of certificateFiles.entries()) {
-      const certificateUpload = await client.query(
-        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-         VALUES ($1,$2,$3,$4,$5,$6,'clean') RETURNING id`,
-        [
-          req.user.id,
-          req.user.tenant_id,
-          safeUploadedOriginalName(certificateFile),
-          certificateFile.filename,
-          certificateFile.mimetype,
-          certificateFile.size,
-        ],
-      );
-      const fileTitle = index === 0 && certificateTitle
-        ? certificateTitle
-        : path.basename(safeUploadedOriginalName(certificateFile), path.extname(certificateFile.originalname)).slice(0, 120)
-          || `Certificate ${index + 1}`;
-      await client.query(
-        `INSERT INTO student_profile_certificates(
-           tenant_id,student_id,uploaded_by,upload_id,title,issuing_organization,issue_date
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [
-          req.user.tenant_id,
-          learner.rows[0].id,
-          req.user.id,
-          certificateUpload.rows[0].id,
-          fileTitle,
-          certificateIssuer,
-          issueDate || null,
-        ],
-      );
-    }
     await client.query(
       `INSERT INTO family_account_verification_codes(application_id,channel,code_hash,expires_at)
        VALUES ($1,'email',$2,NOW()+INTERVAL '10 minutes')`,
@@ -10832,7 +10287,7 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), upload.fie
       await client.query(
         `INSERT INTO student_reward_accounts(
            user_id,tenant_id,leaderboard_opt_in,leaderboard_photo_opt_in,leaderboard_display_name,leaderboard_consent_at
-         ) VALUES ($1,$2,true,true,$3,NOW())`,
+         ) VALUES ($1,$2,true,false,$3,NOW())`,
         [learner.rows[0].id, req.user.tenant_id, profile.leaderboardDisplayName],
       );
     }
@@ -10842,14 +10297,13 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), upload.fie
       [req.user.id, `${name}'s student login is awaiting email verification, profile completion, and administrator approval.`],
     );
     await client.query("COMMIT");
-    committed = true;
     await audit(req, "family.learner.application.create", "family_account_application", applicationId, { relationship });
     if (profile.leaderboardOptIn) {
       await audit(req, "student_reward.leaderboard_consent", "student_reward_account", String(learner.rows[0].id), {
         optIn: true,
         displayName: profile.leaderboardDisplayName,
         audience: "all_signed_in_users",
-        includesProfilePhoto: true,
+        includesProfilePhoto: false,
         consentVersion: 1,
       });
     }
@@ -10879,7 +10333,6 @@ app.post("/api/family/learners", authenticate, requireRole("parent"), upload.fie
     });
   } catch (error) {
     await client.query("ROLLBACK");
-    if (!committed) discardUploads();
     if (error.code === "23505") {
       return res.status(409).json({ error: "An account with this email already exists." });
     }
@@ -10894,7 +10347,7 @@ app.get("/api/student/profile", authenticate, requireRole("student"), async (req
     pool.query(
       `SELECT profile,EXISTS (
          SELECT 1 FROM uploads photo
-         WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status='clean'
+         WHERE photo.id=u.profile_photo_upload_id AND photo.scan_status IN ('clean','unscanned')
        ) AS has_profile_photo
        FROM family_account_applications a
        JOIN users u ON u.id=a.user_id
@@ -10927,7 +10380,7 @@ app.get("/api/student/profile/photo", authenticate, requireRole("student"), asyn
   const result = await pool.query(
     `SELECT up.stored_name,up.mime_type
      FROM users u JOIN uploads up ON up.id=u.profile_photo_upload_id
-     WHERE u.id=$1 AND u.tenant_id=$2 AND up.scan_status='clean'`,
+     WHERE u.id=$1 AND u.tenant_id=$2 AND up.scan_status IN ('clean','unscanned')`,
     [req.user.id, req.user.tenant_id],
   );
   if (!result.rowCount) return res.status(404).json({ error: "Learner photo not found." });
@@ -10945,7 +10398,7 @@ app.get("/api/family/learners/:learnerId/profile-photo", authenticate, requireRo
      JOIN users u ON u.id=f.learner_id AND u.tenant_id=f.tenant_id
      JOIN uploads up ON up.id=u.profile_photo_upload_id
      WHERE f.tenant_id=$1 AND f.guardian_id=$2 AND f.learner_id=$3
-       AND f.revoked_at IS NULL AND up.scan_status='clean'`,
+       AND f.revoked_at IS NULL AND up.scan_status IN ('clean','unscanned')`,
     [req.user.tenant_id, req.user.id, learnerId],
   );
   if (!result.rowCount) return res.status(404).json({ error: "Linked learner photo not found." });
@@ -10987,7 +10440,7 @@ app.get("/api/student-leaderboard/:learnerId/avatar", authenticate, async (req, 
     `SELECT up.stored_name,up.mime_type
      FROM student_reward_accounts a
      JOIN users u ON u.id=a.user_id AND u.tenant_id=a.tenant_id
-     JOIN uploads up ON up.id=u.profile_photo_upload_id AND up.scan_status='clean'
+     JOIN uploads up ON up.id=u.profile_photo_upload_id AND up.scan_status IN ('clean','unscanned')
      WHERE u.id=$1 AND u.role='student' AND u.account_approval_status='approved'
        AND a.leaderboard_opt_in=true AND a.leaderboard_photo_opt_in=true
        AND a.leaderboard_consent_at IS NOT NULL`,
@@ -11453,21 +10906,6 @@ app.post("/api/notifications", authenticate, async (req, res) => {
   res.status(201).json({ notification: result.rows[0] });
 });
 
-app.post("/api/upload", authenticate, upload.single("file"), scanUploadedFiles, async (req, res) => {
-  if (!req.file) return res.status(400).json({ error: "Choose a file." });
-  const forbidden = /\.(exe|bat|cmd|com|scr|js|vbs|msi)$/i.test(req.file.originalname);
-  if (forbidden) {
-    fs.unlinkSync(req.file.path);
-    return res.status(400).json({ error: "This file type is blocked by the local upload policy." });
-  }
-  const result = await pool.query(
-    "INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *",
-    [req.user.id, req.user.tenant_id, req.file.originalname, req.file.filename, req.file.mimetype, req.file.size, req.file.scanStatus],
-  );
-  await audit(req, "file.upload", "upload", String(result.rows[0].id), { name: req.file.originalname, size: req.file.size });
-  res.status(201).json({ upload: result.rows[0], note: "File stored locally after a clean ClamAV malware scan." });
-});
-
 app.get("/api/content-intake", authenticate, requireRole("content", "admin", "system"), async (req, res) => {
   const result = await pool.query(
     `SELECT i.id,i.board,i.grade,i.subject,i.chapter_edition,i.license_reference,
@@ -11499,62 +10937,6 @@ app.get("/api/content-intake/:itemId/file", authenticate, requireRole("content",
     if (error && !res.headersSent) next(error);
   });
 });
-
-app.post(
-  "/api/content-intake",
-  authenticate,
-  requireRole("content", "admin", "system"),
-  upload.single("file"),
-  scanUploadedFiles,
-  async (req, res) => {
-    const file = req.file;
-    if (!file) return res.status(400).json({ error: "Choose a licensed content file to submit." });
-    const originalName = path.basename(String(file.originalname).replaceAll("\\", "/")).slice(0, 255);
-    const extension = path.extname(originalName).toLowerCase();
-    const board = String(req.body.board || "").trim();
-    const grade = String(req.body.grade || "").trim();
-    const subject = String(req.body.subject || "").trim();
-    const chapterEdition = String(req.body.chapterEdition || "").trim();
-    const licenseReference = String(req.body.licenseReference || "").trim();
-    if (![".pdf", ".doc", ".docx", ".txt", ".rtf"].includes(extension)
-      || !board || board.length > 100 || !grade || grade.length > 40
-      || !subject || subject.length > 100 || !chapterEdition || chapterEdition.length > 160
-      || !licenseReference || licenseReference.length > 1000) {
-      await fs.promises.rm(file.path, { force: true });
-      return res.status(400).json({ error: "Provide a supported PDF/document/text file and complete valid curriculum and license metadata." });
-    }
-
-    const client = await pool.connect();
-    let item;
-    try {
-      await client.query("BEGIN");
-      const uploadResult = await client.query(
-        `INSERT INTO uploads(user_id,tenant_id,original_name,stored_name,mime_type,size_bytes,scan_status)
-         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-        [req.user.id, req.user.tenant_id, originalName, file.filename, file.mimetype, file.size, file.scanStatus],
-      );
-      const result = await client.query(
-        `INSERT INTO content_intake_items
-           (id,tenant_id,created_by,upload_id,board,grade,subject,chapter_edition,license_reference)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-         RETURNING id,board,grade,subject,chapter_edition,license_reference,status,created_at`,
-        [crypto.randomUUID(), req.user.tenant_id, req.user.id, uploadResult.rows[0].id,
-          board, grade, subject, chapterEdition, licenseReference],
-      );
-      item = result.rows[0];
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK");
-      await fs.promises.rm(file.path, { force: true });
-      throw error;
-    } finally {
-      client.release();
-    }
-    await audit(req, "content.intake.create", "content_intake_item", item.id, { scanStatus: file.scanStatus });
-    broadcast({ type: "content-intake-updated", tenantId: req.user.tenant_id });
-    res.status(201).json({ item, message: "Upload scanned clean and queued for human rights and quality review. It is not published." });
-  },
-);
 
 app.post("/api/content-intake/:itemId/review", authenticate, requireRole("content", "admin", "system"), async (req, res) => {
   if (!isUuid(req.params.itemId)) return res.status(400).json({ error: "A valid content intake ID is required." });
@@ -11758,8 +11140,7 @@ app.get("/api/analytics/summary", authenticate, async (req, res) => {
         [req.user.tenant_id],
       ),
       pool.query(
-        `SELECT COUNT(*)::int total,
-                COUNT(*) FILTER (WHERE scan_status='clean')::int clean
+        `SELECT COUNT(*)::int total
          FROM uploads f WHERE f.tenant_id=$1
            AND NOT EXISTS (
              SELECT 1 FROM admin_applications a
@@ -11803,8 +11184,7 @@ app.get("/api/analytics/summary", authenticate, async (req, res) => {
       examAverage: Math.round(Number(attempts.rows[0].average)),
       schoolworkItems: schoolwork.rows[0].items,
       schoolworkSubmissions: schoolwork.rows[0].submissions,
-      uploadedFiles: files.rows[0].total,
-      malwareScannedFiles: files.rows[0].clean,
+      storedFiles: files.rows[0].total,
       enrolledLearners: learning.rows[0].learners,
       activeLearningCourses: learning.rows[0].courses,
       completedCourseLessons: learning.rows[0].completed_lessons,
@@ -12167,8 +11547,7 @@ wss.on("connection", (socket, request) => {
         try {
           await client.query("BEGIN");
           const access = await client.query(
-            `SELECT c.id,c.status,
-               EXISTS(SELECT 1 FROM live_class_recordings r WHERE r.class_id=c.id AND r.status IN ('awaiting_consent','recording')) AS recording_active
+            `SELECT c.id,c.status
              FROM live_classes c
              LEFT JOIN live_class_participants p ON p.class_id=c.id AND p.user_id=$3
              WHERE c.id=$1 AND c.tenant_id=$2 AND (c.teacher_id=$3 OR p.user_id IS NOT NULL)
@@ -12177,8 +11556,6 @@ wss.on("connection", (socket, request) => {
           );
           if (!access.rowCount || access.rows[0].status !== "live") {
             joinError = "The class is not live or you are not invited.";
-          } else if (access.rows[0].recording_active) {
-            joinError = "Wait until the active recording or consent request has finished before joining.";
           } else {
             const joined = await client.query(
               "SELECT DISTINCT user_id FROM live_class_attendance WHERE class_id=$1 AND left_at IS NULL",
@@ -12231,74 +11608,6 @@ wss.on("connection", (socket, request) => {
             "UPDATE live_class_attendance SET last_seen_at=NOW() WHERE class_id=$1 AND user_id=$2 AND left_at IS NULL",
             [classId, user.id],
           );
-        }
-      } else if (message.type === "live-class-recording-consent") {
-        const classId = String(message.classId || "");
-        const recordingId = String(message.recordingId || "");
-        if (!session.liveRooms.has(classId) || !isUuid(recordingId) || typeof message.consent !== "boolean") {
-          socket.send(JSON.stringify({ type: "live-class-error", classId, message: "Invalid recording consent response." }));
-          return;
-        }
-        const client = await pool.connect();
-        let recordingStatus = "";
-        let consentError = "";
-        try {
-          await client.query("BEGIN");
-          const access = await client.query(
-            `SELECT r.status,rc.consent
-             FROM live_class_recordings r
-             JOIN live_class_recording_consents rc ON rc.recording_id=r.id AND rc.user_id=$2
-             WHERE r.id=$1 AND r.class_id=$3 AND r.tenant_id=$4
-             FOR UPDATE OF r`,
-            [recordingId, user.id, classId, user.tenant_id],
-          );
-          if (!access.rowCount || access.rows[0].status !== "awaiting_consent" || access.rows[0].consent !== null) {
-            consentError = "This recording consent request is no longer active.";
-          } else if (message.consent === false) {
-            await client.query(
-              "UPDATE live_class_recording_consents SET consent=false,responded_at=NOW() WHERE recording_id=$1 AND user_id=$2",
-              [recordingId, user.id],
-            );
-            await client.query(
-              "UPDATE live_class_recordings SET status='denied',ended_at=NOW(),updated_at=NOW() WHERE id=$1",
-              [recordingId],
-            );
-            recordingStatus = "denied";
-          } else {
-            await client.query(
-              "UPDATE live_class_recording_consents SET consent=true,responded_at=NOW() WHERE recording_id=$1 AND user_id=$2",
-              [recordingId, user.id],
-            );
-            const pending = await client.query(
-              "SELECT COUNT(*) AS pending FROM live_class_recording_consents WHERE recording_id=$1 AND consent IS NULL",
-              [recordingId],
-            );
-            if (Number(pending.rows[0].pending) === 0) {
-              await client.query(
-                "UPDATE live_class_recordings SET status='recording',started_at=NOW(),updated_at=NOW() WHERE id=$1",
-                [recordingId],
-              );
-              recordingStatus = "recording";
-            }
-          }
-          await client.query("COMMIT");
-        } catch (error) {
-          await client.query("ROLLBACK");
-          throw error;
-        } finally {
-          client.release();
-        }
-        if (consentError) {
-          socket.send(JSON.stringify({ type: "live-class-error", classId, message: consentError }));
-        } else if (recordingStatus === "denied") {
-          broadcastLiveClass(classId, {
-            type: "live-class-recording-denied", classId, recordingId,
-            message: "At least one participant did not consent. No recording was made.",
-          });
-        } else if (recordingStatus === "recording") {
-          broadcastLiveClass(classId, {
-            type: "live-class-recording-approved", classId, recordingId,
-          });
         }
       } else if (message.type === "live-class-leave") {
         await leaveLiveClassSocket(socket, String(message.classId || ""));
