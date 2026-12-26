@@ -11,7 +11,7 @@ import {
   api, toast, currentRoute, role, isEducator, lessonTypeLabels, planBadge, objectiveInfo,
   planStatusInfo, dayKey, weekStart, parseDay, addDays, formatWhen, formatDay, localInputValue, openPlan, openPlanEditor, openChapter, errorCard,
 } from "../components/learning-common.js";
-import { registerDownload, downloadButton, block } from "../components/document-download.js";
+import { registerDownload, downloadButton, block, chart, tally } from "../components/document-download.js";
 
 export const lessonPlanRoutes = new Set(["lesson-plans", "lesson-plan", "lesson-plan-edit"]);
 
@@ -88,6 +88,45 @@ function outcomeBlocks(plan) {
     })));
 }
 
+// The same plan for the lesson template: a PDF, Word file or web page with a place for every part.
+function planLesson(plan) {
+  const when = !plan.isSample && plan.scheduledAt ? new Date(plan.scheduledAt) : null;
+  const taught = plan.status === "taught" && plan.outcome;
+  const present = taught ? plan.learners.filter((learner) => learner.attendance !== "absent") : [];
+  const resultsOf = (status) => plan.objectives.flatMap((objective) => {
+    const names = present.filter((learner) => learner.results[objective.id] === status).map((learner) => learner.name);
+    return names.length ? [`${objective.text} (${names.join(", ")})`] : [];
+  });
+  return {
+    title: plan.title,
+    kind: lessonTypeLabels[plan.lessonType],
+    duration: `${plan.durationMinutes} minutes`,
+    facts: [
+      ["Class", plan.chapter?.grade.label],
+      ["Subject", plan.chapter?.subject.name || plan.subjectName],
+      ["Chapter", plan.chapter ? `${plan.chapter.number}: ${plan.chapter.title}` : ""],
+      ["Date", when ? when.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" }) : ""],
+      ["Time", when ? formatWhen(plan.scheduledAt, { withDay: false }) : ""],
+      ["Status", statusText(plan)],
+      ["Learners", plan.learners.map((learner) => learner.name).join(", ")],
+      ["Planned by", plan.author.name || "EduPilot"],
+    ],
+    objectives: [...plan.objectives.map((item) => [item.code, item.text].filter(Boolean).join(" · ")), ...plan.customObjectives],
+    resources: plan.materials.map((item) => [item.label, item.url].filter(Boolean).join(": ")),
+    steps: plan.steps,
+    struggle: plan.support.struggle,
+    challenge: plan.support.challenge,
+    homework: plan.homework ? [plan.homework.title, plan.homework.details].filter(Boolean).join("\n") : "",
+    tip: plan.parentTip,
+    success: taught ? [plan.outcome.result === "well" ? "The lesson went well" : "", ...resultsOf("met")] : [],
+    challenges: taught ? [...resultsOf("partly").map((text) => `Partly: ${text}`), ...resultsOf("not_yet").map((text) => `Not yet: ${text}`),
+      ...plan.learners.filter((learner) => learner.attendance === "absent").map((learner) => `${learner.name} was absent`)] : [],
+    forward: taught ? [plan.outcome.result === "well" ? "" : "Needs another lesson", plan.outcome.parentNote] : [],
+  };
+}
+// The parts of a plan that the template already shows.
+const inLesson = (blocks) => blocks.map((item) => ({ ...item, inLesson: true }));
+
 function planDocument(plan, { includePrivate = false } = {}) {
   return {
     title: plan.title,
@@ -100,7 +139,8 @@ function planDocument(plan, { includePrivate = false } = {}) {
       ["Planned by", plan.author.name || "EduPilot"],
       ["Status", statusText(plan)],
     ],
-    blocks: [...planBlocks(plan), ...outcomeBlocks(plan), ...(includePrivate ? block.section("Private notes", block.text(plan.privateNotes)) : [])],
+    lessons: [planLesson(plan)],
+    blocks: [...inLesson(planBlocks(plan)), ...outcomeBlocks(plan), ...(includePrivate ? block.section("Private notes", block.text(plan.privateNotes)) : [])],
   };
 }
 
@@ -127,14 +167,19 @@ registerDownload("lesson-plans", () => {
     subtitle: range,
     fileName: `Lesson plans - ${range}`,
     meta: [["Plans", String(plans.length)]],
+    lessons: plans.slice(0, fullPlansInExport).map(planLesson),
     blocks: [
+      block.charts(
+        chart.donut("Plans by status", ["draft", "scheduled", "missed", "taught", "cancelled"].map((status) => [planStatusInfo[status]?.[0] || status, plans.filter((plan) => plan.status === status && !plan.isSample).length,
+          { draft: "neutral", scheduled: "info", missed: "warn", taught: "good", cancelled: "bad" }[status]])),
+        chart.bars("Plans by subject", Object.entries(tally(plans, (plan) => plan.chapter?.subject.name || plan.subjectName || "No subject")).sort((a, b) => b[1] - a[1]))),
       block.table(["When", "Lesson", "Subject and chapter", "Type", "Minutes", "Learners", "Status", "Planned by"], plans.map((plan) => [
         plan.isSample ? "" : formatWhen(plan.scheduledAt), plan.title, chapterLine(plan), lessonTypeLabels[plan.lessonType], plan.durationMinutes,
         plan.learners.map((learner) => learner.name).join(", "), statusText(plan), plan.author.name || "EduPilot"]), { primary: true }),
       ...plans.slice(0, fullPlansInExport).flatMap((plan, index) => {
         const [first, ...rest] = planBlocks(plan);
         const line = [chapterLine(plan), plan.isSample ? "" : formatWhen(plan.scheduledAt)].filter(Boolean).join(" · ");
-        return first ? [block.heading(`${index + 1}. ${plan.title}`), block.text(line), first, ...rest] : [];
+        return first ? inLesson([block.heading(`${index + 1}. ${plan.title}`), block.text(line), first, ...rest].filter(Boolean)) : [];
       }),
     ],
     footer: plans.length > fullPlansInExport ? `The table lists all ${plans.length} plans. Full details are included for the first ${fullPlansInExport}.` : "",

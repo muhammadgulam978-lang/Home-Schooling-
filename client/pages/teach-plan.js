@@ -12,7 +12,7 @@ import {
   dayKey, todayKey, parseDay, addDays, mondayOf, formatDay, formatTime, formatWhen, minutesText, localInputValue,
   formObject, busy, subjectField,
 } from "../components/teach-common.js";
-import { registerDownload, downloadButton, block } from "../components/document-download.js";
+import { registerDownload, downloadButton, block, chart } from "../components/document-download.js";
 
 export const planRoutes = new Set(["teach-plan", "teach-timetable", "teach-learner-plans"]);
 
@@ -61,6 +61,18 @@ export async function renderPlanPage(route, { quiet = false } = {}) {
 
 /* ================= Download ================= */
 
+// Goals by status, and how many are achieved in each subject.
+export function goalCharts(goals) {
+  const subjects = [...new Set(goals.map((goal) => goal.subjectName))];
+  const statusOf = (goal) => (goalStatusInfo[goal.status] ? goal.status : "not_started");
+  return block.charts(
+    chart.donut("Goals by status", [["achieved", "good"], ["in_progress", "info"], ["not_started", "neutral"]].map(([status, tone]) => [goalStatusInfo[status][0], goals.filter((goal) => statusOf(goal) === status).length, tone])),
+    chart.stacked("Goals by subject", [["Achieved", "good"], ["In progress", "info"], ["Not started", "neutral"]], subjects.map((subject) => {
+      const own = goals.filter((goal) => goal.subjectName === subject);
+      return [subject, ["achieved", "in_progress", "not_started"].map((status) => own.filter((goal) => statusOf(goal) === status).length)];
+    })));
+}
+
 // Used for the parent's plan, the teacher's Learner plans and "Shared by families".
 export function learningPlanDocument(plan, learnerName, ownerOf = () => "") {
   const achieved = plan.goals.filter((goal) => goal.status === "achieved").length;
@@ -77,6 +89,7 @@ export function learningPlanDocument(plan, learnerName, ownerOf = () => "") {
     ],
     blocks: [
       block.stats([["Goals achieved", `${achieved} of ${plan.goals.length}`], ["Subjects", subjects.length]]),
+      goalCharts(plan.goals),
       ...block.section("Goals", block.table(["Subject", "Goal", "Target date", "Chapter", "Status", "Notes"], subjects.flatMap((subject) => plan.goals
         .filter((goal) => goal.subjectName === subject)
         .map((goal) => [subject, goal.title, goal.targetDate ? formatDay(goal.targetDate) : "", goal.chapter ? String(goal.chapter.number) : "", (goalStatusInfo[goal.status] || goalStatusInfo.not_started)[0], goal.notes || ""])), { primary: true })),
@@ -98,7 +111,13 @@ registerDownload("teach-timetable", () => {
     title: `Weekly timetable · ${state.learner.name}`,
     subtitle: range,
     fileName: `Timetable - ${state.learner.name} - ${state.weekStart}`,
-    blocks: [block.table(["Day", "Time", "Type", "What", "Details", "Status"], items.map((item) => [
+    blocks: [{ type: "week", days: Array.from({ length: 7 }, (_, index) => {
+      const day = dayKey(addDays(parseDay(state.weekStart), index));
+      return { label: formatDay(day, { weekday: "short", day: "numeric" }), items: items.filter((item) => itemDay(item) === day).map((item) => {
+        const [status = "", tone] = itemStatus(item) || [];
+        return { title: item.title, time: item.at ? formatTime(item.at) : "", type: (kindInfo[item.kind] || kindInfo.lesson)[0], status, tone: { green: "good", orange: "warn" }[tone] || "info" };
+      }) };
+    }) }, block.table(["Day", "Time", "Type", "What", "Details", "Status"], items.map((item) => [
       formatDay(itemDay(item), { weekday: "short", day: "numeric", month: "short" }), formatTime(item.at), (kindInfo[item.kind] || kindInfo.lesson)[0],
       item.title, item.detail || "", itemStatus(item)?.[0] || ""]), { primary: true })],
   };

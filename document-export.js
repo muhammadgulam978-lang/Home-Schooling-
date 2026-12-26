@@ -9,11 +9,16 @@
 // block    = { type: "heading", text } | { type: "text", text, label? } | { type: "list", items, ordered? }
 //          | { type: "stats", items: [[label, value]] } | { type: "table", head, rows, primary? }
 //          | { type: "images", items: [{ data: "data:image/jpeg;base64,…", width, height, caption }] }
+//          | { type: "charts", items: [{ kind: "bars" | "donut" | "stacked", title, data, … }] }
+//          | { type: "week", days: [{ label, items: [{ title, time, type, status, tone }] }] }
+// lessons  = lesson plans for the lesson template (PDF, Word, web page). Blocks marked inLesson say the
+//            same thing in words, for the formats without the template.
+// A table marked tiles (label, value) is drawn as number tiles in the PDF.
 // A table marked primary is the document's data: CSV files then hold only that table.
 const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
-const PDFDocument = require("pdfkit");
 const docx = require("docx");
 const JSZip = require("jszip");
+const { renderPdf, lessonParts, isRtl, fitImage, colors, tones, logo, slogan, chartKinds } = require("./document-pdf");
 
 const formats = {
   pdf: { extension: "pdf", mimeType: "application/pdf" },
@@ -25,7 +30,6 @@ const formats = {
 };
 
 const limits = { blocks: 3000, items: 1000, rows: 5000, columns: 20, cells: 100000, images: 40, imageBytes: 400000, text: 20000 };
-const colors = { ink: "#153354", muted: "#5b6b82", brand: "#1f5fbf", line: "#d9e5f5", soft: "#eef4fd" };
 
 /* ================= Checking the document ================= */
 
@@ -64,10 +68,36 @@ function readImage(image) {
   return { data, width, height, caption: clean(image.caption, 200) };
 }
 
-// The largest size that fits the box without stretching the photo.
-function fitImage(image, width, height) {
-  const scale = Math.min(width / image.width, height / image.height);
-  return { width: Math.round(image.width * scale), height: Math.round(image.height * scale) };
+// Charts repeat numbers that are also in the document's tables, so only the PDF and the web page draw them.
+const amount = (value) => Math.max(0, Math.min(1e9, Number(value) || 0));
+const toneName = (value, fallback) => (Object.hasOwn(tones, value) ? value : fallback);
+
+function readChart(chart) {
+  const kind = String(chart?.kind || "");
+  if (!chartKinds.includes(kind)) throw new ExportError("The document has a chart that can't be exported.");
+  const series = listOf(chart.series, 4, "chart").map((item, index) => ({ name: clean(item?.name, 60), tone: toneName(item?.tone, ["one", "two", "three", "four"][index]) }));
+  const data = listOf(chart.data, 12, "chart").map((row, index) => ({
+    label: clean(row?.label, 100) || "–", value: amount(row?.value), display: clean(row?.display, 30) || String(amount(row?.value)),
+    tone: toneName(row?.tone, kind === "donut" ? ["one", "two", "three", "four", "neutral"][Math.min(index, 4)] : ""),
+    values: series.map((_, at) => amount(row?.values?.[at])),
+  }));
+  const some = data.some((row) => row.value > 0 || row.values.some((value) => value > 0));
+  if (!some || (kind === "stacked" && !series.length)) return null;
+  return { kind, title: clean(chart.title, 80) || "Chart", note: clean(chart.note, 120), center: clean(chart.center, 12), tone: toneName(chart.tone, "one"), max: amount(chart.max), series, data };
+}
+
+const words = (value, max = 60) => listOf(value, max, "lesson").map((item) => clean(item, 4000)).filter(Boolean);
+
+function readLesson(lesson) {
+  return {
+    title: clean(lesson?.title, 300) || "Lesson", kind: clean(lesson?.kind, 40), duration: clean(lesson?.duration, 40),
+    // Empty facts stay: the template leaves a line to write on.
+    facts: listOf(lesson?.facts, 12, "lesson").map((pair) => [clean(pair?.[0], 40), clean(pair?.[1], 400)]).filter(([label]) => label),
+    objectives: words(lesson?.objectives), resources: words(lesson?.resources),
+    steps: listOf(lesson?.steps, 40, "lesson").map((step) => ({ title: clean(step?.title, 200) || "Step", minutes: amount(step?.minutes), detail: clean(step?.detail, 6000) })),
+    struggle: clean(lesson?.struggle, 4000), challenge: clean(lesson?.challenge, 4000), homework: clean(lesson?.homework, 4000), tip: clean(lesson?.tip, 4000),
+    success: words(lesson?.success), challenges: words(lesson?.challenges), forward: words(lesson?.forward),
+  };
 }
 
 function normalizeDocument(input) {
@@ -78,6 +108,7 @@ function normalizeDocument(input) {
   let images = 0;
   const blocks = [];
   for (const block of listOf(input.blocks, limits.blocks, "sections")) {
+    const before = blocks.length;
     if (block?.type === "heading" || block?.type === "text") {
       const text = clean(block.text);
       if (text) blocks.push({ type: block.type, text, label: clean(block.label, 200) });
@@ -92,6 +123,15 @@ function normalizeDocument(input) {
       images += items.length;
       if (images > limits.images) throw new ExportError("This document is too large to export (photos).");
       if (items.length) blocks.push({ type: "images", items });
+    } else if (block?.type === "charts") {
+      const items = listOf(block.items, 12, "charts").map(readChart).filter(Boolean);
+      if (items.length) blocks.push({ type: "charts", items });
+    } else if (block?.type === "week") {
+      const days = listOf(block.days, 7, "week").map((day) => ({
+        label: clean(day?.label, 30),
+        items: listOf(day?.items, 40, "week").map((item) => ({ title: clean(item?.title, 300) || "–", time: clean(item?.time, 20), type: clean(item?.type, 40), status: clean(item?.status, 40), tone: ["good", "info", "warn", "bad", "violet"].includes(item?.tone) ? item.tone : "neutral" })),
+      }));
+      if (days.length) blocks.push({ type: "week", days });
     } else if (block?.type === "table") {
       const head = listOf(block.head, limits.columns, "table columns").map((cell) => clean(cell, 200));
       if (!head.length) throw new ExportError("A table needs column names.");
@@ -99,10 +139,11 @@ function normalizeDocument(input) {
         .map((row) => head.map((_, index) => cellValue(Array.isArray(row) ? row[index] : "")));
       cells += rows.length * head.length;
       if (cells > limits.cells) throw new ExportError("This document is too large to export (table rows).");
-      if (rows.length) blocks.push({ type: "table", head, rows, primary: Boolean(block.primary) });
+      if (rows.length) blocks.push({ type: "table", head, rows, primary: Boolean(block.primary), tiles: Boolean(block.tiles) });
     } else {
       throw new ExportError("The document has a section that can't be exported.");
     }
+    if (block.inLesson && blocks.length > before) blocks.at(-1).inLesson = true;
   }
   return {
     title,
@@ -110,353 +151,9 @@ function normalizeDocument(input) {
     fileName: clean(input.fileName, 120) || title,
     meta: pairs(input.meta, "details"),
     blocks,
+    lessons: listOf(input.lessons, 100, "lessons").map(readLesson),
     footer: clean(input.footer, 600),
   };
-}
-
-/* ================= Text direction (Urdu, Sindhi and Arabic run right to left) ================= */
-
-const arabicScript = "\\u0600-\\u065F\\u066A-\\u06EF\\u06FA-\\u06FF\\u0750-\\u077F\\u08A0-\\u08FF\\uFB50-\\uFDFF\\uFE70-\\uFEFC";
-const arabicDigits = "\\u0660-\\u0669\\u06F0-\\u06F9";
-const hasArabic = new RegExp(`[${arabicScript}]`);
-const firstStrong = new RegExp(`[A-Za-z\\u00C0-\\u024F${arabicScript}]`);
-const isRtl = (text) => hasArabic.test(String(text).match(firstStrong)?.[0] || "");
-const runPattern = new RegExp(`[${arabicScript}]+|[${arabicDigits}]+|[^${arabicScript}${arabicDigits}]+`, "g");
-const mirrored = { "(": ")", ")": "(", "[": "]", "]": "[", "{": "}", "}": "{", "«": "»", "»": "«" };
-
-/* ================= PDF ================= */
-
-const fontFile = (family, weight, name) => require.resolve(`@expo-google-fonts/${family}/${weight}/${name}_${weight}.ttf`);
-const fontFiles = {
-  latin: fontFile("noto-sans", "400Regular", "NotoSans"),
-  latinBold: fontFile("noto-sans", "700Bold", "NotoSans"),
-  arabic: fontFile("noto-naskh-arabic", "400Regular", "NotoNaskhArabic"),
-  arabicBold: fontFile("noto-naskh-arabic", "700Bold", "NotoNaskhArabic"),
-};
-
-function pdfWriter(landscape) {
-  const doc = new PDFDocument({ size: "A4", layout: landscape ? "landscape" : "portrait", margin: 0, bufferPages: true, autoFirstPage: false, lang: "en" });
-  for (const [name, file] of Object.entries(fontFiles)) doc.registerFont(name, file);
-  const box = { left: 44, top: 46, bottom: 54 };
-  const page = { width: 0, height: 0 };
-  let y = 0;
-
-  const addPage = () => {
-    doc.addPage();
-    page.width = doc.page.width - box.left * 2;
-    page.height = doc.page.height - box.top - box.bottom;
-    y = box.top;
-  };
-  const bottom = () => doc.page.height - box.bottom;
-
-  const setFont = (arabic, style) => doc.font(`${arabic ? "arabic" : "latin"}${style.bold ? "Bold" : ""}`).fontSize(style.size);
-  const widths = new Map();
-  const widthOf = (run, style) => {
-    const key = `${style.size}${style.bold ? "b" : ""}${run.arabic ? "a" : ""}|${run.text}`;
-    if (!widths.has(key)) {
-      setFont(run.arabic, style);
-      widths.set(key, doc.widthOfString(run.text));
-    }
-    return widths.get(key);
-  };
-
-  // One word becomes one or more runs, each in a single script.
-  function wordRuns(word, rtl) {
-    // In right-to-left text, brackets and stops around a number belong to the sentence, not the number.
-    const parts = (word.match(runPattern) || []).flatMap((part) => (rtl && !hasArabic.test(part)
-      ? part.match(/^[^\p{L}\p{N}]+|[\p{L}\p{N}](?:.*[\p{L}\p{N}%])?|[^\p{L}\p{N}]+$/gu) || [part] : [part]));
-    return parts.map((text) => {
-      const arabic = hasArabic.test(text) || new RegExp(`[${arabicDigits}]`).test(text);
-      const digits = new RegExp(`^[${arabicDigits}]+$`).test(text);
-      const neutral = !arabic && !/[\p{L}\p{N}]/u.test(text);
-      const run = { arabic, rtl: digits ? false : neutral ? rtl : arabic, text };
-      if (neutral && rtl) run.text = [...text].reverse().map((char) => mirrored[char] || char).join("");
-      // Extended Arabic digits are laid out right to left by the font engine; numbers read left to right.
-      if (digits && /[\u06F0-\u06F9]/.test(text)) run.text = [...text].reverse().join("");
-      return run;
-    });
-  }
-
-  // Emoji and rare symbols are not in the fonts; drop them instead of printing empty boxes.
-  const drawable = (value) => String(value).replace(/[→➜➔]/g, "›")
-    .replace(/[\u200D\uFE0F]|\p{Extended_Pictographic}/gu, (char) => (/[©®™]/.test(char) ? char : ""));
-
-  // Splits text into lines that fit the width. Long words (links) are cut to fit.
-  function layout(text, width, style) {
-    const lines = [];
-    const space = widthOf({ text: " " }, style);
-    for (const paragraph of drawable(text).split("\n")) {
-      const rtl = isRtl(paragraph);
-      let line = { rtl, width: 0, runs: [] };
-      const flush = () => { lines.push(line); line = { rtl, width: 0, runs: [] }; };
-      for (const word of paragraph.split(/\s+/).filter(Boolean)) {
-        const runs = wordRuns(word, rtl);
-        const wordWidth = runs.reduce((sum, run) => sum + widthOf(run, style), 0);
-        if (line.runs.length && line.width + space + wordWidth > width) flush();
-        if (wordWidth > width) {
-          for (const run of runs) {
-            let part = "";
-            for (const char of run.text) {
-              if (part && line.width + widthOf({ ...run, text: part + char }, style) > width) {
-                line.runs.push({ ...run, text: part, gap: 0 });
-                line.width += widthOf({ ...run, text: part }, style);
-                flush();
-                part = "";
-              }
-              part += char;
-            }
-            line.runs.push({ ...run, text: part, gap: 0 });
-            line.width += widthOf({ ...run, text: part }, style);
-          }
-          continue;
-        }
-        runs.forEach((run, index) => line.runs.push({ ...run, gap: index === 0 && line.runs.length ? space : 0 }));
-        line.width += wordWidth + (line.width ? space : 0);
-      }
-      flush();
-    }
-    return lines;
-  }
-
-  const lineHeight = (style) => style.size * 1.5;
-
-  function drawLine(line, x, top, width, style) {
-    // Runs against the line's own direction keep their order as a group.
-    const groups = [];
-    for (const run of line.runs) {
-      const last = groups.at(-1);
-      if (last && last.rtl === run.rtl) last.runs.push(run);
-      else groups.push({ rtl: run.rtl, runs: [run] });
-    }
-    doc.fillColor(style.color || colors.ink);
-    const baseline = top + style.size * 1.1;
-    let cursor = line.rtl ? x + width : x;
-    const put = (run, at) => {
-      setFont(run.arabic, style);
-      doc.text(run.text, at, baseline, { lineBreak: false, baseline: "alphabetic" });
-    };
-    for (const group of groups) {
-      const total = group.runs.reduce((sum, run) => sum + widthOf(run, style) + run.gap, 0);
-      const lead = group.runs[0].gap;
-      let at = line.rtl ? cursor - total : cursor + lead;
-      const inner = total - lead;
-      if (group.rtl) {
-        let right = at + inner;
-        group.runs.forEach((run, index) => {
-          right -= widthOf(run, style) + (index ? run.gap : 0);
-          put(run, right);
-        });
-      } else {
-        group.runs.forEach((run, index) => {
-          if (index) at += run.gap;
-          put(run, at);
-          at += widthOf(run, style);
-        });
-      }
-      cursor = line.rtl ? cursor - total : cursor + total;
-    }
-  }
-
-  function text(value, style, { x = box.left, width = page.width, after = 4 } = {}) {
-    for (const line of layout(value, width, style)) {
-      if (y + lineHeight(style) > bottom()) addPage();
-      drawLine(line, x, y, width, style);
-      y += lineHeight(style);
-    }
-    y += after;
-  }
-
-  return {
-    doc, box, page, addPage, bottom, layout, drawLine, lineHeight, text,
-    get y() { return y; },
-    set y(value) { y = value; },
-    room(height) { if (y + height > bottom()) addPage(); },
-  };
-}
-
-function columnWidths(pdf, block, style, total) {
-  const pad = 12;
-  const sample = block.rows.length > 300 ? block.rows.filter((_, index) => index % Math.ceil(block.rows.length / 300) === 0) : block.rows;
-  const textWidth = (value, bold) => Math.max(...pdf.layout(String(value).slice(0, 200), 100000, { ...style, bold }).map((line) => line.width));
-  const wanted = block.head.map((head, index) => Math.max(textWidth(head, true), ...sample.map((row) => textWidth(row[index], false))) + pad);
-  const least = block.head.map((head, index) => {
-    const words = [head, ...sample.map((row) => row[index])].flatMap((value) => String(value).slice(0, 200).split(/\s+/)).filter(Boolean);
-    const longest = words.reduce((best, word) => (word.length > best.length ? word : best), "");
-    return Math.min(wanted[index], Math.min(textWidth(longest, true) + pad, total / 4));
-  });
-  const sum = (list) => list.reduce((all, value) => all + value, 0);
-  if (sum(wanted) <= total) return wanted.map((value) => value + ((total - sum(wanted)) * value) / sum(wanted));
-  if (sum(least) >= total) return least.map((value) => (value * total) / sum(least));
-  // Narrow columns keep the width they want; the wide ones share what is left.
-  const widths = [];
-  let left = total;
-  wanted.map((_, index) => index).sort((a, b) => wanted[a] - wanted[b]).forEach((index, position) => {
-    widths[index] = Math.min(wanted[index], Math.max(least[index], left / (wanted.length - position)));
-    left -= widths[index];
-  });
-  return widths.map((value) => (value * total) / sum(widths));
-}
-
-function pdfTable(pdf, block) {
-  const { doc, box } = pdf;
-  const style = { size: block.head.length > 7 ? 7.5 : 9 };
-  const height = pdf.lineHeight(style);
-  const widths = columnWidths(pdf, block, style, pdf.page.width);
-  const starts = widths.map((_, index) => box.left + widths.slice(0, index).reduce((sum, value) => sum + value, 0));
-  const total = widths.reduce((sum, value) => sum + value, 0);
-  const cellLines = (row, bold) => row.map((cell, index) => pdf.layout(cell === "" ? "–" : cell, widths[index] - 11, { ...style, bold }));
-  const head = cellLines(block.head, true);
-  const headHeight = Math.max(...head.map((lines) => lines.length)) * height + 9;
-
-  const drawHead = () => {
-    doc.rect(box.left, pdf.y, total, headHeight).fill(colors.brand);
-    head.forEach((lines, index) => lines.forEach((line, at) => pdf.drawLine(line, starts[index] + 6, pdf.y + 4.5 + at * height, widths[index] - 11, { ...style, bold: true, color: "#ffffff" })));
-    pdf.y += headHeight;
-  };
-  pdf.room(headHeight + height * 2 + 9);
-  drawHead();
-  block.rows.forEach((row, rowIndex) => {
-    let lines = cellLines(row, false);
-    // A row moves to the next page whole; only rows taller than a page are split.
-    while (lines.some((cell) => cell.length)) {
-      const needed = Math.max(...lines.map((cell) => cell.length));
-      let fits = Math.floor((pdf.bottom() - pdf.y - 9) / height);
-      const wholePage = Math.floor((pdf.page.height - headHeight - 9) / height);
-      if (fits < needed && (needed <= wholePage || fits < 1)) {
-        pdf.addPage();
-        drawHead();
-        fits = wholePage;
-      }
-      const count = Math.min(needed, fits);
-      const rowHeight = count * height + 9;
-      if (rowIndex % 2) doc.rect(box.left, pdf.y, total, rowHeight).fill("#f6f9fe");
-      lines.forEach((cell, index) => cell.slice(0, count).forEach((line, at) => pdf.drawLine(line, starts[index] + 6, pdf.y + 4.5 + at * height, widths[index] - 11, style)));
-      doc.moveTo(box.left, pdf.y + rowHeight).lineTo(box.left + total, pdf.y + rowHeight).lineWidth(0.6).strokeColor(colors.line).stroke();
-      pdf.y += rowHeight;
-      lines = lines.map((cell) => cell.slice(count));
-    }
-  });
-  pdf.y += 10;
-}
-
-function pdfStats(pdf, items) {
-  const { doc, box, page } = pdf;
-  const perRow = Math.min(items.length, page.width > 600 ? 6 : 4);
-  const gap = 8;
-  const width = (page.width - gap * (perRow - 1)) / perRow;
-  for (let start = 0; start < items.length; start += perRow) {
-    const cells = items.slice(start, start + perRow).map(([label, value]) => ({
-      value: pdf.layout(value, width - 18, { size: 14, bold: true }),
-      label: pdf.layout(label, width - 18, { size: 8 }),
-    }));
-    const height = Math.max(...cells.map((cell) => cell.value.length * 21 + cell.label.length * 12)) + 14;
-    pdf.room(height + gap);
-    cells.forEach((cell, index) => {
-      const x = box.left + index * (width + gap);
-      doc.roundedRect(x, pdf.y, width, height, 6).fill(colors.soft);
-      cell.value.forEach((line, at) => pdf.drawLine(line, x + 9, pdf.y + 6 + at * 21, width - 18, { size: 14, bold: true, color: colors.brand }));
-      cell.label.forEach((line, at) => pdf.drawLine(line, x + 9, pdf.y + 7 + cell.value.length * 21 + at * 12, width - 18, { size: 8, color: colors.muted }));
-    });
-    pdf.y += height + gap;
-  }
-  pdf.y += 4;
-}
-
-function pdfImages(pdf, items) {
-  const { doc, box, page } = pdf;
-  const gap = 12;
-  const width = (page.width - gap * 2) / 3;
-  const style = { size: 8, color: colors.muted };
-  for (let start = 0; start < items.length; start += 3) {
-    const row = items.slice(start, start + 3).map((image) => ({ image, size: fitImage(image, width, 170), lines: image.caption ? pdf.layout(image.caption, width, style).slice(0, 3) : [] }));
-    const height = Math.max(...row.map((cell) => cell.size.height + cell.lines.length * 12)) + 10;
-    pdf.room(height);
-    row.forEach(({ image, size, lines }, index) => {
-      const x = box.left + index * (width + gap);
-      try {
-        doc.image(image.data, x, pdf.y, size);
-      } catch {
-        return; // A damaged photo is skipped; the rest of the document still downloads.
-      }
-      lines.forEach((line, at) => pdf.drawLine(line, x, pdf.y + size.height + 2 + at * 12, width, style));
-    });
-    pdf.y += height;
-  }
-  pdf.y += 4;
-}
-
-function renderPdf(document) {
-  const landscape = document.blocks.some((block) => block.type === "table" && block.head.length > 7);
-  const pdf = pdfWriter(landscape);
-  const { doc, box } = pdf;
-  doc.info.Title = document.title;
-  doc.info.Creator = "EduPilot";
-  const done = new Promise((resolve, reject) => {
-    const parts = [];
-    doc.on("data", (part) => parts.push(part));
-    doc.on("end", () => resolve(Buffer.concat(parts)));
-    doc.on("error", reject);
-  });
-
-  pdf.addPage();
-  doc.rect(0, 0, doc.page.width, 8).fill(colors.brand);
-  if (document.subtitle) pdf.text(document.subtitle, { size: 9, bold: true, color: colors.brand }, { after: 2 });
-  pdf.text(document.title, { size: 19, bold: true }, { after: 6 });
-  for (const [label, value] of document.meta) {
-    const style = { size: 9.5 };
-    const lines = pdf.layout(value, pdf.page.width - 120, style);
-    pdf.room(pdf.lineHeight(style));
-    pdf.drawLine(pdf.layout(label, 112, { ...style, bold: true })[0], box.left, pdf.y, 112, { ...style, bold: true, color: colors.muted });
-    for (const line of lines) {
-      pdf.room(pdf.lineHeight(style));
-      pdf.drawLine(line, box.left + 120, pdf.y, pdf.page.width - 120, style);
-      pdf.y += pdf.lineHeight(style);
-    }
-  }
-  doc.moveTo(box.left, pdf.y + 6).lineTo(box.left + pdf.page.width, pdf.y + 6).lineWidth(0.8).strokeColor(colors.line).stroke();
-  pdf.y += 16;
-
-  document.blocks.forEach((block) => {
-    if (block.type === "heading") {
-      pdf.room(70);
-      pdf.y += 4;
-      pdf.text(block.text, { size: 12.5, bold: true, color: colors.brand }, { after: 3 });
-    } else if (block.type === "text") {
-      if (block.label) {
-        pdf.room(34);
-        pdf.text(block.label, { size: 10, bold: true }, { after: 0 });
-      }
-      pdf.text(block.text, { size: 10 }, { after: 7 });
-    } else if (block.type === "list") {
-      block.items.forEach((item, index) => {
-        const style = { size: 10 };
-        pdf.room(pdf.lineHeight(style));
-        const mark = block.ordered ? `${index + 1}.` : "•";
-        const rtl = isRtl(item);
-        pdf.drawLine(pdf.layout(mark, 22, style)[0], rtl ? box.left + pdf.page.width - 14 : box.left + 4, pdf.y, 22, { ...style, bold: block.ordered, color: colors.brand });
-        pdf.text(item, style, { x: rtl ? box.left : box.left + 24, width: pdf.page.width - 24, after: 3 });
-      });
-      pdf.y += 6;
-    } else if (block.type === "stats") pdfStats(pdf, block.items);
-    else if (block.type === "images") pdfImages(pdf, block.items);
-    else pdfTable(pdf, block);
-  });
-  if (document.footer) {
-    pdf.y += 6;
-    pdf.text(document.footer, { size: 8, color: colors.muted });
-  }
-
-  const { count } = doc.bufferedPageRange();
-  for (let index = 0; index < count; index += 1) {
-    doc.switchToPage(index);
-    const style = { size: 8, color: colors.muted };
-    const at = doc.page.height - 34;
-    const label = pdf.layout(`Page ${index + 1} of ${count}`, 200, style)[0];
-    pdf.drawLine(pdf.layout("EduPilot", 200, style)[0], box.left, at, 200, style);
-    pdf.drawLine(label, box.left + pdf.page.width - label.width, at, label.width + 1, style);
-  }
-  doc.end();
-  return done;
 }
 
 /* ================= Word ================= */
@@ -483,7 +180,7 @@ function renderDocx(document) {
     const widths = lengths.map((value) => Math.floor((value * contentWidth) / totalLength));
     const cell = (value, index, heading) => new TableCell({
       borders, width: { size: widths[index], type: WidthType.DXA }, margins: { top: 60, bottom: 60, left: 100, right: 100 },
-      shading: heading ? { type: ShadingType.CLEAR, color: "auto", fill: hex(colors.brand) } : undefined,
+      shading: heading ? { type: ShadingType.CLEAR, color: "auto", fill: hex(colors.navy) } : undefined,
       children: [paragraph(value === "" ? "–" : value, { size, bold: heading, color: heading ? "FFFFFF" : undefined })],
     });
     return new Table({
@@ -493,14 +190,63 @@ function renderDocx(document) {
     });
   };
 
+  const none = { style: BorderStyle.NONE, size: 0, color: "FFFFFF" };
+  const noBorders = { top: none, bottom: none, left: none, right: none };
+  // A table of coloured or white boxes: rows of [width share, fill, paragraphs, borders?].
+  const boxes = (rows, header = false) => {
+    const widthOf = (share) => Math.floor(share * contentWidth);
+    return new Table({
+      width: { size: contentWidth, type: WidthType.DXA }, columnWidths: rows[0].map(([share]) => widthOf(share)),
+      rows: rows.map((row, index) => new TableRow({ tableHeader: header && !index, children: row.map(([share, fill, content, edges = borders]) => new TableCell({
+        width: { size: widthOf(share), type: WidthType.DXA }, borders: edges, margins: { top: 90, bottom: 90, left: 140, right: 140 }, verticalAlign: edges === noBorders ? "center" : "top",
+        shading: { type: ShadingType.CLEAR, color: "auto", fill: hex(fill) }, children: content,
+      })) })),
+    });
+  };
+  const gap = (after = 100) => new Paragraph({ spacing: { after }, children: [] });
+  const white = { color: "FFFFFF", bold: true };
+  const banner = (title, detail) => [boxes([[
+    [0.15, colors.navy, [new Paragraph({ alignment: AlignmentType.CENTER, children: [new ImageRun({ type: "png", data: logo, transformation: { width: 66, height: 66 } })] })], noBorders],
+    [0.85, colors.navy, [paragraph(`EDUPILOT HOME SCHOOLING  ·  ${slogan}`, { bold: true, size: 15, color: "7FE3DE" }), paragraph(title, { ...white, size: 36 }, { heading: HeadingLevel.TITLE }), ...(detail ? [paragraph(detail, { size: 19, color: "D6E4FF" })] : [])], noBorders],
+  ]]), gap()];
+  const facts = (list) => {
+    const cells = list.map(([label, value]) => [0.5, "#fff9ec", [new Paragraph({ children: [new TextRun({ text: `${label}: `, bold: true, size: 18, color: hex(colors.brand) }), new TextRun({ text: value, bold: true, rightToLeft: isRtl(value) })] })]]);
+    if (cells.length % 2) cells.push([0.5, "#fff9ec", [paragraph("")]]);
+    return Array.from({ length: cells.length / 2 }, (_, index) => cells.slice(index * 2, index * 2 + 2));
+  };
+  // The lesson template as editable tables. Empty parts keep room to type in.
+  const lessonTables = (lesson) => {
+    const parts = lessonParts(lesson);
+    const points = (items) => (items.length ? items.map((item) => paragraph(isRtl(item) ? item : `•  ${item}`, { size: 20 }, { spacing: { after: 40 } })) : [paragraph(""), paragraph("")]);
+    const row = (color, title, content) => [[0.27, color, [paragraph(title, { ...white, size: 19 })]], [0.73, "#ffffff", content]];
+    const plain = (text) => (text ? [paragraph(text, { size: 20 })] : [paragraph(""), paragraph("")]);
+    const activities = parts.activities.length ? parts.activities : Array.from({ length: 5 }, () => null);
+    return [
+      ...banner(lesson.title, ["Lesson plan", lesson.kind, lesson.duration].filter(Boolean).join(" · ")),
+      ...(lesson.facts.length ? [boxes(facts(lesson.facts)), gap()] : []),
+      boxes([
+        ...parts.cards.slice(0, 2).map((part) => row(part.color, part.title, points(part.items))),
+        row("#2868eb", "Introduction", plain(parts.intro)),
+        ...activities.map((step, index) => row(["#2868eb", "#0b7a88", "#6d45d9", "#b85c00", "#15774a"][index % 5], `Activity ${index + 1}${step?.minutes ? ` · ${step.minutes} min` : ""}`,
+          step ? [paragraph(step.title, { bold: true, size: 21 }), ...(step.detail ? [paragraph(step.detail, { size: 20 })] : [])] : plain(""))),
+        ...parts.cards.slice(2).map((part) => row(part.color, part.title, points(part.items))),
+      ]),
+      gap(),
+      paragraph("Lesson evaluation (Reflection)", { bold: true, size: 24, color: hex(colors.navy) }, { keepNext: true, spacing: { after: 80 } }),
+      boxes([parts.evaluation.map((part) => [1 / 3, part.color, [paragraph(part.title, { ...white, size: 19 }, { alignment: AlignmentType.CENTER, keepNext: true })]]), parts.evaluation.map((part) => [1 / 3, "#ffffff", [...points(part.items), paragraph("")]])]),
+      gap(),
+    ];
+  };
+
   const children = [];
   const numbering = [];
-  if (document.subtitle) children.push(paragraph(document.subtitle, { bold: true, size: 18, color: hex(colors.brand) }, { spacing: { after: 40 } }));
-  children.push(paragraph(document.title, { bold: true, size: 38, color: hex(colors.ink) }, { heading: HeadingLevel.TITLE, spacing: { after: 120 } }));
-  for (const [label, value] of document.meta) {
-    children.push(new Paragraph({ spacing: { after: 40 }, children: [new TextRun({ text: `${label}: `, bold: true, color: hex(colors.muted) }), new TextRun({ text: value, rightToLeft: isRtl(value) })] }));
-  }
+  const { lessons } = document;
+  if (lessons.length !== 1) {
+    children.push(...banner(document.title, document.subtitle));
+    if (document.meta.length) children.push(boxes(facts(document.meta)), gap());
+  } else children.push(...lessonTables(lessons[0]));
   document.blocks.forEach((block, blockIndex) => {
+    if (lessons.length && block.inLesson) return;
     if (block.type === "heading") children.push(paragraph(block.text, { bold: true, size: 26, color: hex(colors.brand) }, { heading: HeadingLevel.HEADING_1, keepNext: true, spacing: { before: 260, after: 90 } }));
     else if (block.type === "text") {
       if (block.label) children.push(paragraph(block.label, { bold: true }, { keepNext: true, spacing: { after: 20 } }));
@@ -520,6 +266,7 @@ function renderDocx(document) {
     }
   });
   if (document.footer) children.push(paragraph(document.footer, { size: 16, color: hex(colors.muted) }, { spacing: { before: 200 } }));
+  if (lessons.length > 1) lessons.forEach((lesson) => children.push(new Paragraph({ pageBreakBefore: true, children: [] }), ...lessonTables(lesson)));
 
   const file = new docx.Document({
     title: document.title, creator: "EduPilot", description: document.subtitle,
@@ -527,7 +274,7 @@ function renderDocx(document) {
     styles: { default: { document: { run: { font: "Calibri", size: 21, color: hex(colors.ink) } } } },
     sections: [{
       properties: { page: { size: { width: 11906, height: 16838, orientation: landscape ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT }, margin: { top: 850, bottom: 850, left: 850, right: 850 } } },
-      footers: { default: new Footer({ children: [new Paragraph({ alignment: AlignmentType.RIGHT, children: [new TextRun({ size: 16, color: hex(colors.muted), children: ["EduPilot · Page ", PageNumber.CURRENT, " of ", PageNumber.TOTAL_PAGES] })] })] }) },
+      footers: { default: new Footer({ children: [new Paragraph({ alignment: AlignmentType.RIGHT, children: [new TextRun({ size: 16, color: hex(colors.muted), children: ["EduPilot Home Schooling · Page ", PageNumber.CURRENT, " of ", PageNumber.TOTAL_PAGES] })] })] }) },
       children,
     }],
   });
@@ -650,7 +397,32 @@ function renderTxt(document) {
 
 function renderHtml(document) {
   const text = (value) => escapeMarkup(value).replace(/\n/g, "<br>");
-  const body = document.blocks.map((block) => {
+  const { lessons } = document;
+  const bar = (share, tone) => `<i style="width:${Math.min(100, share * 100).toFixed(1)}%;background:${tones[tone] || tones.one}"></i>`;
+  const chartRows = (chart) => {
+    const row = (label, marks, value) => `<div class="bar"><span dir="auto">${text(label)}</span><b>${marks}</b><strong>${text(value)}</strong></div>`;
+    if (chart.kind === "stacked") {
+      const sums = chart.data.map((item) => item.values.reduce((sum, value) => sum + value, 0));
+      const most = Math.max(...sums, 1);
+      return chart.data.map((item, index) => row(item.label, item.values.map((value, part) => (value ? bar(value / most, chart.series[part].tone) : "")).join(""), sums[index])).join("")
+        + `<p class="key">${chart.series.map((series) => `<span><i style="background:${tones[series.tone]}"></i>${text(series.name)}</span>`).join("")}</p>`;
+    }
+    const most = chart.max || (chart.kind === "donut" ? chart.data.reduce((sum, item) => sum + item.value, 0) : Math.max(...chart.data.map((item) => item.value), 1));
+    return chart.data.map((item) => row(item.label, item.value ? bar(item.value / most, item.tone || chart.tone) : "", item.display)).join("");
+  };
+  const lessonHtml = (lesson) => {
+    const parts = lessonParts(lesson);
+    const points = (items) => (items.length ? `<ul>${items.map((item) => `<li dir="auto">${text(item)}</li>`).join("")}</ul>` : '<p class="blank"></p>');
+    const activities = parts.activities.length ? parts.activities : Array.from({ length: 5 }, () => ({ title: "", detail: "" }));
+    return `<section class="lesson">${lessons.length > 1 ? `<h2 dir="auto">${text(lesson.title)}</h2>` : ""}<dl class="meta">${lesson.facts.map(([label, value]) => `<div><dt>${text(label)}</dt><dd dir="auto">${text(value) || "–"}</dd></div>`).join("")}</dl>
+<div class="plan"><div>${parts.cards.map((part) => `<article style="border-color:${part.color};background:${part.fill}"><h3 style="color:${part.color}">${text(part.title)}</h3>${points(part.items)}</article>`).join("")}</div>
+<div><article><h3>Introduction</h3>${parts.intro ? `<p dir="auto">${text(parts.intro)}</p>` : '<p class="blank"></p>'}</article>${activities.map((step, index) => `<article><h3 dir="auto"><b class="number">${String(index + 1).padStart(2, "0")}</b> ${text(step.title || `Activity ${index + 1}`)}${step.minutes ? ` · ${step.minutes} min` : ""}</h3>${step.detail ? `<p dir="auto">${text(step.detail)}</p>` : '<p class="blank"></p>'}</article>`).join("")}</div></div>
+<div class="evaluation">${parts.evaluation.map((part) => `<article><h3 style="background:${part.color}">${text(part.title)}</h3>${points(part.items)}</article>`).join("")}</div></section>`;
+  };
+  const blocks = lessons.length ? document.blocks.filter((block) => !block.inLesson) : document.blocks;
+  const body = blocks.map((block) => {
+    if (block.type === "week") return "";
+    if (block.type === "charts") return `<div class="charts">${block.items.map((chart) => `<figure><figcaption>${text(chart.title)}</figcaption>${chartRows(chart)}${chart.note ? `<small>${text(chart.note)}</small>` : ""}</figure>`).join("")}</div>`;
     if (block.type === "heading") return `<h2 dir="auto">${text(block.text)}</h2>`;
     if (block.type === "text") return `${block.label ? `<h3 dir="auto">${text(block.label)}</h3>` : ""}<p dir="auto">${text(block.text)}</p>`;
     if (block.type === "list") return `<${block.ordered ? "ol" : "ul"}>${block.items.map((item) => `<li dir="auto">${text(item)}</li>`).join("")}</${block.ordered ? "ol" : "ul"}>`;
@@ -661,18 +433,24 @@ function renderHtml(document) {
   return Buffer.from(`<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${text(document.title)}</title>
 <style>
-body{max-width:920px;margin:0 auto;padding:28px 20px;color:${colors.ink};background:#fff;font:16px/1.55 "Segoe UI",system-ui,"Noto Naskh Arabic",sans-serif}
-h1{margin:0 0 10px;font-size:28px}h2{margin:26px 0 8px;color:${colors.brand};font-size:19px}h3{margin:12px 0 2px;font-size:16px}p{margin:0 0 10px}
-.kicker{margin:0;color:${colors.brand};font-weight:700}.meta{display:grid;grid-template-columns:max-content 1fr;gap:2px 16px;margin:0 0 16px;padding-bottom:14px;border-bottom:1px solid ${colors.line}}.meta dt{color:${colors.muted};font-weight:600}.meta dd{margin:0}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:0 0 14px}.stats div{padding:12px;border-radius:10px;background:${colors.soft}}.stats dd{margin:0;color:${colors.brand};font-size:21px;font-weight:700}.stats dt{color:${colors.muted};font-size:13px}
+*{box-sizing:border-box}body{margin:0;color:${colors.ink};background:${colors.page};font:16px/1.55 "Segoe UI",system-ui,"Noto Naskh Arabic",sans-serif}
+.top{color:#fff;background:linear-gradient(100deg,${colors.navy} 62%,${colors.brand});border-bottom:4px solid ${colors.gold}}.top>div,main{max-width:980px;margin:0 auto;padding:20px}.top>div{display:flex;gap:18px;align-items:center}.top img{width:78px;height:78px;border-radius:50%;background:#fff;padding:2px}
+.top p{margin:0;color:#d6e4ff}.top .brand{color:#7fe3de;font-size:13px;font-weight:700}h1{margin:2px 0;font-size:28px;line-height:1.2}h2{margin:26px 0 10px;padding-inline-start:10px;border-inline-start:4px solid ${colors.gold};font-size:20px}h3{margin:12px 0 2px;font-size:16px}p{margin:0 0 10px}
+.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px 18px;margin:0 0 16px;padding:14px 16px;border:1px solid #f3d391;border-radius:12px;background:#fff9ec}.meta dt{color:${colors.brand};font-size:12px;font-weight:700}.meta dd{margin:0;font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:0 0 16px}.stats div{padding:12px;border-radius:12px;color:#fff;background:#2868eb;text-align:center}.stats div:nth-child(5n+2){background:#0b7a88}.stats div:nth-child(5n+3){background:#6d45d9}.stats div:nth-child(5n+4){background:#b85c00}.stats div:nth-child(5n){background:#15774a}.stats dd{margin:0;font-size:23px;font-weight:700}.stats dt{font-size:13px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px;margin-bottom:16px}.charts figure{padding:14px;border:1px solid ${colors.line};border-radius:12px;background:#fff}.charts figcaption{margin-bottom:8px;color:${colors.ink};font-size:15px;font-weight:700}.bar{display:grid;grid-template-columns:34% 1fr auto;gap:8px;align-items:center;font-size:13px}.bar b{display:flex;gap:2px;height:10px;border-radius:5px;background:${colors.soft};overflow:hidden}.key{display:flex;flex-wrap:wrap;gap:4px 14px;margin:8px 0 0;color:${colors.muted};font-size:12px}.key i{display:inline-block;width:9px;height:9px;margin-inline-end:5px;border-radius:50%}
 .photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px;margin-bottom:14px}figure{margin:0}figure img{max-width:100%;border-radius:8px}figcaption{color:${colors.muted};font-size:13px}
-.table{overflow-x:auto;margin-bottom:14px}table{width:100%;border-collapse:collapse;font-size:14px}th{background:${colors.brand};color:#fff}th,td{padding:8px 10px;border:1px solid ${colors.line};text-align:start;vertical-align:top}footer{margin-top:26px;color:${colors.muted};font-size:13px}
+.plan{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:16px}.plan article{margin-bottom:12px;padding:12px 14px;border:1px solid ${colors.line};border-radius:12px;background:#fff}.plan h3{margin:0 0 4px}.number{display:inline-block;padding:1px 7px;border-radius:5px;color:#fff;background:${colors.brand};font-size:14px}ul{margin:0;padding-inline-start:20px}.blank{height:52px;border-bottom:1px dashed ${colors.rule}}
+.evaluation{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:26px}.evaluation article{border:1px solid ${colors.line};border-radius:10px;background:#fff;overflow:hidden}.evaluation h3{margin:0;padding:6px;color:#fff;text-align:center}.evaluation ul,.evaluation p{margin:8px 12px}@media(max-width:640px){.plan,.evaluation{grid-template-columns:1fr}}
+.table{overflow-x:auto;margin-bottom:14px}table{width:100%;border-collapse:collapse;background:#fff;font-size:14px}th{background:${colors.navy};color:#fff}tbody tr:nth-child(even){background:#edf3fd}th,td{padding:8px 10px;border:1px solid ${colors.line};text-align:start;vertical-align:top}footer{margin-top:26px;color:${colors.muted};font-size:13px}
+@media print{*{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
 </style></head><body>
-${document.subtitle ? `<p class="kicker" dir="auto">${text(document.subtitle)}</p>` : ""}<h1 dir="auto">${text(document.title)}</h1>
-${document.meta.length ? `<dl class="meta">${document.meta.map(([label, value]) => `<dt>${text(label)}</dt><dd dir="auto">${text(value)}</dd>`).join("")}</dl>` : ""}
-${body}
+<header class="top"><div><img src="data:image/png;base64,${logo.toString("base64")}" alt="EduPilot Home Schooling"><div><p class="brand">EDUPILOT HOME SCHOOLING · ${slogan}</p><h1 dir="auto">${text(document.title)}</h1>${document.subtitle ? `<p dir="auto">${text(document.subtitle)}</p>` : ""}</div></div></header><main>
+${document.meta.length && lessons.length !== 1 ? `<dl class="meta">${document.meta.map(([label, value]) => `<div><dt>${text(label)}</dt><dd dir="auto">${text(value)}</dd></div>`).join("")}</dl>` : ""}
+${lessons.length === 1 ? lessonHtml(lessons[0]) : ""}${body}
+${lessons.length > 1 ? lessons.map(lessonHtml).join("\n") : ""}
 ${document.footer ? `<footer dir="auto">${text(document.footer)}</footer>` : ""}
-</body></html>`, "utf8");
+</main></body></html>`, "utf8");
 }
 
 /* ================= Files and the route ================= */
@@ -686,6 +464,8 @@ function safeFileName(name) {
 async function exportDocument(format, input) {
   if (!Object.hasOwn(formats, format)) throw new ExportError("Choose PDF, Word, Excel, CSV, web page or text.");
   const document = normalizeDocument(input);
+  // Word, Excel, CSV and text have the same numbers in their tables.
+  if (!["pdf", "html"].includes(format)) document.blocks = document.blocks.filter((block) => !["charts", "week"].includes(block.type));
   return {
     body: await renderers[format](document),
     mimeType: formats[format].mimeType,
@@ -701,6 +481,7 @@ let workers = 0;
 function isLarge(format, input) {
   if (!["pdf", "docx"].includes(format) || !Array.isArray(input?.blocks)) return false;
   let size = 0;
+  size += (input.lessons?.length || 0) * 100;
   for (const block of input.blocks) {
     if (block?.type === "images") return true;
     size += block?.type === "table" ? (block.rows?.length || 0) * (block.head?.length || 0) : 5;

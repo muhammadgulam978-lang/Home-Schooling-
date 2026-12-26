@@ -1,6 +1,6 @@
 import { icon, escapeHtml } from "../utils.js";
 import { currentApiUser, currentApiUserId } from "../session.js";
-import { registerDownload, downloadButton, block } from "../components/document-download.js";
+import { registerDownload, downloadButton, block, chart } from "../components/document-download.js";
 import {
   epActionCard, epArt, epBadge, epEmptyState, epIconBadge, epLoadingState, epNotice, epPage, epProgress, epRecord, epStat,
 } from "../components/ui-kit.js";
@@ -678,7 +678,11 @@ registerDownload("learning-passport", async () => {
     subtitle: "Learning record",
     fileName: `Learning passport - ${data.subject.name}`,
     meta: [["Name", data.subject.name], ["Prepared", recordDay(new Date())]],
-    blocks: [block.heading("Learning evidence"), evidenceTable(data.evidence) || block.text("No learning evidence recorded yet.")],
+    blocks: [
+      block.charts(
+        chart.bars("Scores by topic", data.evidence.map((entry) => [entry.topic, entry.score, `${entry.score}%`]), { max: 100 }),
+        chart.donut("Checked by", [["Teacher reviewed", data.evidence.filter((entry) => entry.verification_status === "teacher_reviewed").length, "good"], ["Self-reported", data.evidence.filter((entry) => entry.verification_status !== "teacher_reviewed").length, "neutral"]])),
+      block.heading("Learning evidence"), evidenceTable(data.evidence) || block.text("No learning evidence recorded yet.")],
     footer: "A draft record made from this EduPilot account. It is not a certified transcript.",
   };
 });
@@ -692,6 +696,9 @@ function learningReportDocument(report) {
     meta: [["Prepared", recordDay(new Date())]],
     blocks: [
       block.stats([["Enrolled courses", totals.enrolledCourses], ["Lessons completed", totals.completedLessons], ["Results awaiting review", totals.pendingReviews], ["Teacher-reviewed results", totals.teacherReviewedAttempts]]),
+      block.charts(
+        chart.bars("Course progress", report.courses.filter((course) => Number(course.lesson_count)).map((course) => [course.title, (Number(course.completed_lessons) / Number(course.lesson_count)) * 100, `${Number(course.completed_lessons)} of ${Number(course.lesson_count)}`]), { max: 100 }),
+        chart.bars("Teacher-reviewed skills (latest)", report.objectiveEvidence.map((item) => [item.objective, item.latest_score, `${item.latest_score}%`]), { max: 100, tone: "two" })),
       ...block.section("Course progress", block.table(["Course", "Subject", "Lessons completed", "Lessons"], report.courses.map((course) => [course.title, course.subject, Number(course.completed_lessons), Number(course.lesson_count)]))),
       ...block.section("Skills your teacher has reviewed", block.table(["Skill", "Course", "Latest", "Average", "Attempts"], report.objectiveEvidence.map((item) => [item.objective, item.course_title, `${item.latest_score}%`, `${item.average_score}%`, Number(item.reviewed_attempts)]))),
       ...block.section("Assessment attempts", block.table(["Assessment", "Course", "Score", "Status"], report.attempts.map((attempt) => [attempt.assessment_title, attempt.course_title,

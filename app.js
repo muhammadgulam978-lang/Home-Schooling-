@@ -49,7 +49,7 @@ import { enhancePublicPage } from "./client/components/public-motion.js";
 const studentAiRoutes = new Set(["tutor", "ai-assistant-lab", "tutor-agent-hub", "ai-learning-center"]);
 import { loadCurriculumOptions, curriculumPicker, pickerStateFrom, readCurriculumChoice, moveToNextClass, subjectLibraryStatus } from "./client/components/curriculum-picker.js";
 import { learnerImportStrip } from "./client/components/learner-import.js";
-import { registerDownload, downloadButton, block } from "./client/components/document-download.js";
+import { registerDownload, downloadButton, block, chart } from "./client/components/document-download.js";
 import {
   readHomeOperationsState, writeHomeOperationsState,
   homeOperationsId, homeOperationsAudit, homeOperationsFormValues,
@@ -2278,7 +2278,7 @@ async function renderOperationsAnalyticsPage(route = "analytics-overview") {
     registerDownload("analytics", () => ({
       title,
       subtitle: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }),
-      blocks: [block.table(["Measure", "Value"], cards.map(([value, label]) => [label, value ?? 0]), { primary: true })],
+      blocks: [block.table(["Measure", "Value"], cards.map(([value, label]) => [label, value ?? 0]), { primary: true, tiles: true })],
       footer: "Counted from records saved in EduPilot. A zero means nothing has been recorded yet. These numbers do not predict results, grades or mastery.",
     }));
     const content = epPage(`<div class="ep-actions">${downloadButton("analytics")}</div>${growthSection}<div class="ep-notice ep-notice-line ep-tone-blue">${icon("chart")}<span>${isTenant ? escapeHtml(data.notice) : isEducator ? "These numbers come from the courses you created or are assigned to. They do not predict results, grades or mastery." : "These numbers come from your own saved activity. They do not predict results, grades or mastery."}</span></div>
@@ -4923,7 +4923,8 @@ registerDownload("schoolwork-report", () => ({
   subtitle: "Educator-reviewed marks",
   fileName: "EduPilot unofficial report card",
   meta: [["Prepared", new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })]],
-  blocks: [block.table(["Learner", "Course", "Subject", "Schoolwork", "Type", "Score", "Out of", "Reviewed", "Educator feedback"], schoolworkReportRows.map((row) => [
+  blocks: [block.charts(chart.bars("Reviewed marks", schoolworkReportRows.filter((row) => Number(row.max_score) > 0).map((row) => [row.title, (Number(row.score) / Number(row.max_score)) * 100, `${Number(row.score)} / ${Number(row.max_score)}`]), { max: 100 })),
+  block.table(["Learner", "Course", "Subject", "Schoolwork", "Type", "Score", "Out of", "Reviewed", "Educator feedback"], schoolworkReportRows.map((row) => [
     row.learner_name, row.course_title, row.subject, row.title, row.kind, Number(row.score), Number(row.max_score), formatSchoolworkDate(row.reviewed_at), row.feedback || ""]), { primary: true })],
   footer: "Reviewed marks are shown individually; no weighted average or official grade is calculated. This is not a certified transcript or an official school record.",
 }));

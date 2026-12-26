@@ -35,7 +35,7 @@ test("PDF is a real PDF with the document's text", async () => {
   assert.equal(file.fileName, "Lesson plan Adding fractions.pdf");
   assert.equal(file.body.subarray(0, 5).toString(), "%PDF-");
   const { text } = await pdfText(file.body);
-  for (const words of ["Adding fractions", "Objectives", "Add like fractions", "Ayaan", "Page 1 of 1"]) assert.ok(text.includes(words), words);
+  for (const words of ["Adding fractions", "Objectives", "Add like fractions", "Ayaan", "1 / 1", "EDUPILOT HOME SCHOOLING"]) assert.ok(text.includes(words), words);
 });
 
 test("long tables run over several PDF pages without losing rows", async () => {
@@ -101,4 +101,49 @@ test("bad requests are refused with a clear message", async () => {
 test("text direction follows the first letter", () => {
   assert.equal(isRtl("12 کسور plus"), true);
   assert.equal(isRtl("Fractions کسور"), false);
+});
+
+const lesson = {
+  title: "Test", kind: "New lesson", duration: "45 minutes", facts: [["Class", "Grade 5"], ["Date", ""]],
+  steps: [{ title: "Warm-up", minutes: 5, detail: "Name fractions" }, { title: "Teach", minutes: 20, detail: "Show strips" }, { title: "Quick check", minutes: 5, detail: "One question" }],
+};
+
+test("lesson plans use the lesson template, and an empty plan still gets every part on one page", async () => {
+  const empty = await pdfText((await exportDocument("pdf", { title: "Test", lessons: [{ title: "Test", facts: [["Class", ""]] }] })).body);
+  assert.equal(empty.total, 1);
+  for (const words of ["SUCCESS CRITERIA", "Introduction", "Activity 5", "HOMEWORK", "LESSON EVALUATION"]) assert.ok(empty.text.includes(words), words);
+
+  // Blocks marked inLesson are the plan in words: only the formats without the template show them.
+  const document = { title: "Test", lessons: [lesson], blocks: [{ type: "text", text: "Plan in words", inLesson: true }, { type: "text", text: "Class results" }] };
+  const { text } = await pdfText((await exportDocument("pdf", document)).body);
+  for (const words of ["Teach · 20 min", "Show strips", "Warm-up (5 min)", "Class results"]) assert.ok(text.includes(words), words);
+  assert.ok(!text.includes("Plan in words"));
+  assert.ok((await exportDocument("txt", document)).body.toString("utf8").includes("Plan in words"));
+  const word = await mammoth.extractRawText({ buffer: (await exportDocument("docx", document)).body });
+  const page = (await exportDocument("html", document)).body.toString("utf8");
+  for (const output of [word.value, page]) for (const words of ["Show strips", "Class results", "Way forward"]) assert.ok(output.includes(words), words);
+});
+
+test("a very long lesson plan flows over pages without losing text", async () => {
+  const objectives = Array.from({ length: 50 }, (_, index) => `Objective number${index} in full words for the learner`);
+  const steps = Array.from({ length: 30 }, (_, index) => ({ title: `Part${index}`, minutes: 5, detail: `${"Explain the idea. ".repeat(index === 9 ? 330 : 25)}End${index}.` }));
+  const { text, total } = await pdfText((await exportDocument("pdf", { title: "Long", lessons: [{ title: "Long", objectives, steps }] })).body);
+  assert.ok(total > 3);
+  for (let index = 0; index < 50; index += 1) assert.ok(text.includes(`number${index}`), `objective ${index}`);
+  for (let index = 0; index < 30; index += 1) assert.ok(text.includes(`End${index}.`), `step ${index}`);
+});
+
+test("charts and the week are drawn in the PDF; charts without numbers are left out", async () => {
+  const document = { title: "Report", blocks: [
+    { type: "charts", items: [
+      { kind: "donut", title: "Goals by status", data: [{ label: "Achieved", value: 3, tone: "good" }, { label: "Not started", value: 1, tone: "neutral" }] },
+      { kind: "bars", title: "Nothing yet", data: [{ label: "Maths", value: 0 }] },
+      { kind: "stacked", title: "Syllabus", series: [{ name: "Taught", tone: "good" }], data: [{ label: "Science", values: [4] }] }] },
+    { type: "week", days: [{ label: "Mon 21", items: [{ title: "Plants", time: "09:00", tone: "good" }] }, { label: "Tue 22" }] },
+    { type: "table", tiles: true, head: ["Measure", "Value"], rows: [["Lessons", 7]] }] };
+  const { text } = await pdfText((await exportDocument("pdf", document)).body);
+  for (const words of ["Goals by status", "75%", "Syllabus", "Science", "Mon 21", "Plants", "Free", "Lessons"]) assert.ok(text.includes(words), words);
+  assert.ok(!text.includes("Nothing yet"));
+  for (const format of ["docx", "xlsx", "csv", "html", "txt"]) assert.ok((await exportDocument(format, document)).body.length > 20, format);
+  await assert.rejects(exportDocument("pdf", { title: "Bad", blocks: [{ type: "charts", items: [{ kind: "spiral" }] }] }), /chart/);
 });

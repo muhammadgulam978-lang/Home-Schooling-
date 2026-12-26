@@ -35,12 +35,36 @@ export const block = {
   list: (items, ordered = false) => (items?.length ? { type: "list", items, ordered } : null),
   stats: (items) => ({ type: "stats", items: items.map(([label, value]) => [label, String(value ?? "–")]) }),
   table: (head, rows, options = {}) => (rows?.length ? { type: "table", head, rows, ...options } : null),
+  charts: (...items) => ({ type: "charts", items: items.filter((item) => item?.data.length) }),
   // A heading with its content, or nothing when there is no content.
   section: (title, ...content) => {
     const shown = content.flat().filter(Boolean);
     return shown.length ? [{ type: "heading", text: title }, ...shown] : [];
   },
 };
+
+// Charts for the PDF and the web page. The document's tables hold the same numbers for every format.
+// Tones: good, info, warn, bad, neutral for a state; leave the tone out when it says nothing.
+const largest = 10;
+const shorten = (rows) => (rows.length > largest ? { rows: rows.slice(0, largest), note: `First ${largest} of ${rows.length}. The table lists all.` } : { rows, note: "" });
+
+export const chart = {
+  // parts: [[label, value, tone]]
+  donut: (title, parts, center = "") => ({ kind: "donut", title, center, data: parts.map(([label, value, tone]) => ({ label, value: Number(value) || 0, tone })) }),
+  // rows: [[label, value, words shown beside it, tone]]; max 100 for percentages
+  bars: (title, rows, { max = 0, tone = "one" } = {}) => {
+    const shown = shorten(rows);
+    return { kind: "bars", title, max, tone, note: shown.note, data: shown.rows.map(([label, value, display, own]) => ({ label, value: Number(value) || 0, display: String(display ?? value), tone: own })) };
+  },
+  // series: [[name, tone]]; rows: [[label, [values]]]
+  stacked: (title, series, rows) => {
+    const shown = shorten(rows);
+    return { kind: "stacked", title, note: shown.note, series: series.map(([name, tone]) => ({ name, tone })), data: shown.rows.map(([label, values]) => ({ label, values })) };
+  },
+};
+
+// How many records have each key: tally(goals, (goal) => goal.status).achieved
+export const tally = (items, keyOf) => items.reduce((counts, item) => ({ ...counts, [keyOf(item)]: (counts[keyOf(item)] || 0) + 1 }), {});
 
 /* ---------- files ---------- */
 

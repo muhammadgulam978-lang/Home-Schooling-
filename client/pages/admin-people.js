@@ -1,6 +1,6 @@
 import { icon, escapeHtml, classText } from "../utils.js";
 import { epAvatar, epBadge, epStat } from "../components/ui-kit.js";
-import { registerDownload, downloadButton, block } from "../components/document-download.js";
+import { registerDownload, downloadButton, block, chart, tally } from "../components/document-download.js";
 
 /* Admin and Super Admin people screens: Teachers, Tutors, Parents, Students.
    Search, filters, sort, paging, export, and per-row View profile,
@@ -57,11 +57,16 @@ registerDownload("people", async ({ id: route }) => {
   if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || "The list couldn't be loaded.");
   const [head, ...rows] = readCsv(await response.text());
   const day = (value) => (/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(value) ? new Date(value).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : value);
+  const column = (name) => head.indexOf(name);
+  const counts = (at, none) => (at < 0 ? [] : Object.entries(tally(rows, (row) => row[at] || none)).sort((a, b) => b[1] - a[1]));
   return {
     title: peopleRoutes[route].title,
     subtitle: `${rows.length} ${rows.length === 1 ? "account" : "accounts"} · ${new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}`,
     fileName: `EduPilot ${peopleRoutes[route].title}`,
-    blocks: [block.table(head, rows.map((row) => row.map((value) => day(sourceLabels[value] || value))), { primary: true })],
+    blocks: [block.charts(
+      chart.donut("Accounts", counts(column("Active"), "No").map(([active, count]) => (active === "Yes" ? ["Active", count, "good"] : ["Suspended", count, "warn"]))),
+      chart.bars("How they joined", counts(column("How they joined"), "not_recorded").map(([name, count]) => [sourceLabels[name] || name, count]), { tone: "two" })),
+    block.table(head, rows.map((row) => row.map((value) => day(sourceLabels[value] || value))), { primary: true })],
   };
 });
 

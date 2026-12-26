@@ -8,7 +8,7 @@ import {
   loadLearners, chosenLearner, learnerPicker, taughtLearners, noTaughtChildren, goalBadge, goalStatusInfo, levelBadge, levelInfo, ratingInfo,
   dayKey, todayKey, addDays, formatDay, formatWhen, minutesText, localInputValue, subjectField, formObject, busy,
 } from "../components/teach-common.js";
-import { registerDownload, downloadButton, block } from "../components/document-download.js";
+import { registerDownload, downloadButton, block, chart } from "../components/document-download.js";
 
 export const recordRoutes = new Set(["teach-work", "teach-portfolio", "teach-checks", "teach-reports"]);
 
@@ -206,6 +206,9 @@ registerDownload("teach-portfolio", async () => {
     fileName: `Portfolio - ${learner.name}`,
     meta: [["Learner", learner.name], ["Class", learner.grade || ""], ["Prepared", formatDay(todayKey())]],
     blocks: [
+      block.charts(
+        chart.donut("Ratings", [["excellent", "good"], ["good", "info"], ["needs_work", "warn"]].map(([rating, tone]) => [ratingInfo[rating][0], entries.filter((entry) => entry.kind !== "work" && entry.rating === rating).length, tone])),
+        chart.bars("Work by subject", [...new Set(entries.map((entry) => entry.subjectName || "Other"))].map((subject) => [subject, entries.filter((entry) => (entry.subjectName || "Other") === subject).length]).sort((a, b) => b[1] - a[1]))),
       block.table(["Date", "Subject", "Work", "Result", "Notes", "Files"], entries.map((entry) => [
         formatDay(entry.date), entry.subjectName || "", entry.title,
         entry.kind === "work" ? (entry.score !== null ? `${entry.score}/${entry.maxScore}` : "Checked") : ratingInfo[entry.rating]?.[0] || "",
@@ -356,6 +359,9 @@ export function reportDocument(report) {
     blocks: [
       block.stats([["Time learning", minutesText(hours.totalMinutes)], ["Learning days", report.schoolDays], ["Goals achieved", goals.total ? `${goals.achieved}/${goals.total}` : "–"],
         [`Checked work (${work.checked} of ${work.assigned})`, work.averagePercent !== null ? `${work.averagePercent}%` : "–"]]),
+      block.charts(
+        chart.bars("Time by subject", hours.bySubject.map((row) => [row.subject, row.minutes, minutesText(row.minutes)])),
+        chart.donut("Goals by status", [["achieved", "good"], ["in_progress", "info"], ["not_started", "neutral"]].map(([status, tone]) => [goalStatusInfo[status][0], goals.list.filter((goal) => (goalStatusInfo[goal.status] ? goal.status : "not_started") === status).length, tone]))),
       ...block.section("Time by subject", block.table(["Subject", "Time", "Minutes"], hours.bySubject.map((row) => [row.subject, minutesText(row.minutes), row.minutes]))),
       report.skipped ? block.text(`${report.skipped} lesson${report.skipped === 1 ? "" : "s"} skipped.`) : null,
       ...block.section("Goals", block.table(["Subject", "Goal", "Target date", "Status"], goals.list.map((goal) => [goal.subjectName, goal.title, goal.targetDate ? formatDay(goal.targetDate) : "", (goalStatusInfo[goal.status] || goalStatusInfo.not_started)[0]]))),

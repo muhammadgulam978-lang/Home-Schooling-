@@ -8,7 +8,7 @@ import {
   loadLearners, chosenLearner, chooseLearner, learnerPicker, dayKey, todayKey, parseDay, addDays, mondayOf, formatDay, formatTime,
   minutesText, busy,
 } from "../components/teach-common.js";
-import { registerDownload, downloadButton, block } from "../components/document-download.js";
+import { registerDownload, downloadButton, block, chart } from "../components/document-download.js";
 
 export const attendanceRoutes = new Set(["timetable-attendance"]);
 
@@ -214,6 +214,9 @@ registerDownload("attendance", () => {
     meta: [["Learner", state.learner.name], ["Class", state.learner.grade || ""]],
     blocks: [
       block.stats([["Attendance rate", summary.rate === null ? "–" : `${summary.rate}%`], ["Present", summary.present], ["Absent", summary.absent], ["Excused", summary.excused]]),
+      block.charts(
+        chart.donut("Sessions this month", [["Present", summary.present, "good"], ["Absent", summary.absent, "bad"], ["Excused", summary.excused, "neutral"]]),
+        chart.bars("Present by subject", summary.bySubject.filter((row) => row.total).map((row) => [row.subject, (row.present / row.total) * 100, `${row.present} of ${row.total}`]), { max: 100, tone: "good" })),
       ...block.section("By subject", block.table(["Subject", "Present", "Sessions"], summary.bySubject.map((row) => [row.subject, row.present, row.total]))),
       ...block.section("Register", block.table(["Date", "Time", "Session", "Type", "Subject", "With", "Attendance", "Minutes", "Reason"], sessions.filter((item) => item.status !== "upcoming").map((item) => [
         item.day, formatTime(item.at), item.title, kindInfo[item.kind][0], item.subjectName || "", item.with || "", statusInfo[item.status]?.[0] || item.status, item.minutes || "", item.reason || ""]), { primary: true })),

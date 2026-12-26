@@ -5,7 +5,7 @@
 import { icon, escapeHtml, classText } from "../utils.js";
 import { epEmptyState, epLoadingState, epPage, epStat, epAvatar, epBadge } from "../components/ui-kit.js";
 import { api, currentRoute, role, chooseLearner, openChapter, openPlanEditor, errorCard, objectiveInfo } from "../components/learning-common.js";
-import { registerDownload, downloadButton, block } from "../components/document-download.js";
+import { registerDownload, downloadButton, block, chart } from "../components/document-download.js";
 
 export const curriculumInsightRoutes = new Set(["teaching-progress", "curriculum-coverage"]);
 
@@ -55,6 +55,9 @@ async function showTeacher() {
       subtitle: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }),
       blocks: [
         block.stats([["Learners", learners.length], ["Lessons scheduled", total("scheduled")], ["Lessons taught", total("taught")], ["Need rescheduling", total("missed")]]),
+        block.charts(
+          chart.stacked("Lessons by learner", [["Taught", "good"], ["Scheduled", "info"], ["Needs rescheduling", "warn"]], learners.map((learner) => [learner.name, [learner.lessons.taught, learner.lessons.scheduled, learner.lessons.missed]])),
+          chart.bars("Practice average (60 days)", learners.filter((learner) => learner.practice.average !== null).map((learner) => [learner.name, learner.practice.average, `${learner.practice.average}%`]), { max: 100 })),
         ...block.section("Learners", block.table(["Learner", "Class", "Scheduled", "Taught", "Needs rescheduling", "Practice (60 days)", "Quizzes"], learners.map((learner) => [
           learner.name, [classText(learner.grade), learner.board].filter(Boolean).join(" · "), learner.lessons.scheduled, learner.lessons.taught, learner.lessons.missed,
           learner.practice.average === null ? "" : `${learner.practice.average}%`, learner.practice.attempts]))),
@@ -89,6 +92,9 @@ async function showCoverage() {
       meta: role() === "system" ? [["Showing", state.allAcademies ? "All academies" : "This academy"]] : [],
       blocks: [
         block.stats([["Learners on library subjects", data.learnersCounted], ["Subjects being studied", data.coverage.length], ["People planning lessons", data.teachers.length], ["Lessons taught", plansTaught]]),
+        block.charts(
+          chart.bars("Syllabus covered", data.coverage.map((row) => [`${row.subject} · ${row.grade}`, row.percent, `${row.percent}%`]), { max: 100 }),
+          chart.stacked("Lesson plans by teacher", [["Taught", "good"], ["Scheduled", "info"], ["Needs rescheduling", "warn"], ["Draft", "neutral"]], data.teachers.map((row) => [row.name, [row.taught, row.scheduled, row.missed, row.draft]]))),
         ...block.section("Syllabus covered", block.table(["Board", "Class", "Subject", "Learners", "Chapters", "Covered"], data.coverage.map((row) => [row.board, row.grade, row.subject, row.learners, row.chapters, `${row.percent}%`]))),
         ...block.section("Lesson plans by teacher", block.table(["Name", "Role", "Drafts", "Scheduled", "Taught", "Needs rescheduling", "Cancelled"], data.teachers.map((row) => [row.name, row.role, row.draft, row.scheduled, row.taught, row.missed, row.cancelled]))),
       ],

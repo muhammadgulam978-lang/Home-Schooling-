@@ -3,7 +3,7 @@ import { currentApiUser, currentApiUserId } from "../session.js";
 import { learningServiceError, renderLearningStudyPlan } from "./student.js";
 import { formatPublicPlanPrice, formatInvoiceStatus, invoiceStatusClass, publicPageData, editablePublicPageRoutes } from "./public.js";
 import { publicPageLinks } from "../components/site-shell.js";
-import { registerDownload, downloadButton, block } from "../components/document-download.js";
+import { registerDownload, downloadButton, block, chart } from "../components/document-download.js";
 import {
   epActionCard, epAvatar, epBadge, epEmptyState, epIconBadge, epLoadingState, epMetaChips, epNotice, epPage, epProgress, epRecord, epStat, epWave,
 } from "../components/ui-kit.js";
@@ -175,14 +175,17 @@ function familyInsightsDocument(data) {
   return {
     title: "Family learning insights",
     subtitle: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }),
-    blocks: learners.flatMap((learner) => [
+    blocks: [block.charts(
+      chart.bars("Lessons completed", learners.filter((learner) => learner.availableLessons > 0).map((learner) => [learner.learnerName, (learner.completedLessons / learner.availableLessons) * 100, `${learner.completedLessons} of ${learner.availableLessons}`]), { max: 100 }),
+      chart.stacked("Assessment attempts", [["Reviewed", "good"], ["Awaiting review", "warn"]], learners.map((learner) => [learner.learnerName, [learner.reviewedAssessments, learner.pendingAssessments]]))),
+    ...learners.flatMap((learner) => [
       block.heading(learner.learnerName),
       block.table(["What", "Now"], [
         ["Lessons completed", `${learner.completedLessons} of ${learner.availableLessons}`], ["Active courses", learner.enrolledCourses], ["Last learning activity", when(learner.lastLearningActivity)],
         ["Active family goals", learner.activeGoals], ["Goals past review date", learner.overdueGoals], ["Published assignments and exams", learner.assignedSchoolwork],
         ["Assessment attempts reviewed", learner.reviewedAssessments], ["Assessment attempts awaiting review", learner.pendingAssessments],
         ["Academic plans", learner.academicPlans], ["Learning resources", learner.learningResources], ["Family submissions", learner.sharedRecords]]),
-    ]),
+    ])],
     footer: "Assessment scores remain provisional until an assigned educator completes review. These counts are descriptive only and do not determine learner ability or progress.",
   };
 }

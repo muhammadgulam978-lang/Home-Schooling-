@@ -13,7 +13,7 @@ import {
   dayKey, weekStart, parseDay, addDays, formatWhen, formatDay, openChapter, openSubject, openPlan, openPlanEditor, errorCard,
 } from "../components/learning-common.js";
 import { addMaterialFor } from "./materials.js";
-import { registerDownload, downloadButton, block } from "../components/document-download.js";
+import { registerDownload, downloadButton, block, chart, tally } from "../components/document-download.js";
 
 export const learningRoutes = new Set(["learn-subject", "learn-chapter", "learning-week", "learning-map", "learning-report"]);
 
@@ -276,6 +276,7 @@ const objectiveWords = { met: "Met", partly: "Partly", not_yet: "Not yet" };
 
 function reportDocument(data) {
   const { summary, learner, academic } = data;
+  const results = tally(data.objectives, (row) => row.status);
   return {
     title: `Progress report · ${learner.name}`,
     subtitle: data.period.label,
@@ -286,6 +287,11 @@ function reportDocument(data) {
       block.stats([["Chapters covered", summary.chaptersCovered], ["Lessons taught", summary.lessonsTaught], ["Lessons attended", summary.attended], ["Objectives met", summary.objectivesMet],
         ["Still working on", summary.objectivesWorking], ["Practice average", summary.practiceAverage === null ? "–" : `${summary.practiceAverage}%`]]),
       summary.lessonsMissed ? block.text(`${summary.lessonsMissed} planned lesson${summary.lessonsMissed === 1 ? " was" : "s were"} not taught this period.`) : null,
+      block.charts(
+        chart.stacked("Syllabus so far (chapters)", [["Mastered", "good"], ["Practised", "info"], ["Taught", "warn"], ["Not started", "neutral"]],
+          data.subjects.map((subject) => [subject.name, [subject.counts.mastered, subject.counts.practised, subject.counts.taught, subject.counts.not_started]])),
+        chart.donut("Learning objectives", [["Met", results.met, "good"], ["Partly", results.partly, "warn"], ["Not yet", results.not_yet, "bad"]]),
+        chart.bars("Practice average", data.practice.map((row) => [row.subject, row.average, `${row.average}%`]), { max: 100 })),
       ...block.section("Syllabus so far", block.table(["Subject", "Chapters", "Mastered", "Practised", "Taught", "Not started"], data.subjects.map((subject) => [subject.name, subject.total, subject.counts.mastered, subject.counts.practised, subject.counts.taught, subject.counts.not_started]))),
       ...block.section("Chapters covered this period", block.table(["Subject", "Chapter", "Title"], data.chapters.map((chapter) => [chapter.subject, chapter.number, chapter.title]))),
       ...block.section("Practice", block.table(["Subject", "Quizzes taken", "Average score"], data.practice.map((row) => [row.subject, row.attempts, `${row.average}%`]))),
