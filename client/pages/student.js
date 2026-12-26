@@ -1,5 +1,6 @@
 import { icon, escapeHtml } from "../utils.js";
 import { currentApiUser, currentApiUserId } from "../session.js";
+import { registerDownload, downloadButton, block } from "../components/document-download.js";
 import {
   epActionCard, epArt, epBadge, epEmptyState, epIconBadge, epLoadingState, epNotice, epPage, epProgress, epRecord, epStat,
 } from "../components/ui-kit.js";
@@ -509,7 +510,7 @@ export function renderLearningSystemsHub() {
         </div><div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit">Save comparison</button></div></form>
         <div class="ep-record-list">${scenarios || '<p class="ep-empty-line">No comparisons saved yet.</p>'}</div>`, "", "study plan")}
       ${panel("Learning passport", `<p>Download the learning record saved on your account. It is a draft export, not a certified transcript.</p>
-        <div class="ep-actions"><button class="ep-button ep-button-primary" type="button" data-action="download-learning-passport">${icon("download")} Download account record</button></div>`, "", "portfolio")}
+        <div class="ep-actions">${downloadButton("learning-passport", { tone: "primary" })}<button class="ep-button ep-button-secondary" type="button" data-action="download-learning-passport">${icon("file")} Data file (JSON)</button></div>`, "", "portfolio")}
     </div>${links}`);
 }
 
@@ -664,6 +665,42 @@ const originalContentNotice = noticeLine("Courses are original EduPilot resource
 function attemptStatus(attempt) {
   if (attempt.kind === "diagnostic") return ["Not graded", "slate"];
   return attempt.status === "teacher_reviewed" ? ["Teacher reviewed", "green"] : [String(attempt.status).replaceAll("_", " "), "orange"];
+}
+
+const recordDay = (value) => (value ? new Date(value).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "");
+const evidenceTable = (rows) => block.table(["Date", "Subject", "Topic", "Score", "Checked by"], rows.map((entry) => [
+  recordDay(entry.created_at), entry.subject, entry.topic, `${entry.score}%`, entry.verification_status === "teacher_reviewed" ? "Teacher reviewed" : "Self-reported"]), { primary: true });
+
+registerDownload("learning-passport", async () => {
+  const data = await window.edupilotApi.request("/api/interop/passport");
+  return {
+    title: `Learning passport · ${data.subject.name}`,
+    subtitle: "Learning record",
+    fileName: `Learning passport - ${data.subject.name}`,
+    meta: [["Name", data.subject.name], ["Prepared", recordDay(new Date())]],
+    blocks: [block.heading("Learning evidence"), evidenceTable(data.evidence) || block.text("No learning evidence recorded yet.")],
+    footer: "A draft record made from this EduPilot account. It is not a certified transcript.",
+  };
+});
+
+function learningReportDocument(report) {
+  const { totals } = report;
+  return {
+    title: "Learning report",
+    subtitle: currentApiUser()?.name || "",
+    fileName: `Learning report ${currentApiUser()?.name || ""}`,
+    meta: [["Prepared", recordDay(new Date())]],
+    blocks: [
+      block.stats([["Enrolled courses", totals.enrolledCourses], ["Lessons completed", totals.completedLessons], ["Results awaiting review", totals.pendingReviews], ["Teacher-reviewed results", totals.teacherReviewedAttempts]]),
+      ...block.section("Course progress", block.table(["Course", "Subject", "Lessons completed", "Lessons"], report.courses.map((course) => [course.title, course.subject, Number(course.completed_lessons), Number(course.lesson_count)]))),
+      ...block.section("Skills your teacher has reviewed", block.table(["Skill", "Course", "Latest", "Average", "Attempts"], report.objectiveEvidence.map((item) => [item.objective, item.course_title, `${item.latest_score}%`, `${item.average_score}%`, Number(item.reviewed_attempts)]))),
+      ...block.section("Assessment attempts", block.table(["Assessment", "Course", "Score", "Status"], report.attempts.map((attempt) => [attempt.assessment_title, attempt.course_title,
+        attempt.kind === "diagnostic" ? "" : `${attempt.status === "teacher_reviewed" ? attempt.final_score : attempt.auto_score}%`,
+        attempt.kind === "diagnostic" ? "Starting check" : attempt.status === "teacher_reviewed" ? "Reviewed" : "Provisional"]))),
+      ...block.section("Learning evidence", evidenceTable(report.evidence)).map((item) => (item.type === "table" ? { ...item, primary: false } : item)),
+    ],
+    footer: "Only teacher-reviewed results count as verified. Finishing lessons and starting checks do not prove mastery.",
+  };
 }
 
 function learningStats(totals) {
@@ -901,7 +938,8 @@ export async function renderLearningService(route) {
         const reviewedEvidence = report.evidence.filter((entry) => entry.verification_status === "teacher_reviewed");
         const selfReported = report.evidence.filter((entry) => entry.verification_status !== "teacher_reviewed");
         const list = (rows, empty = "") => `<div class="ep-record-list">${rows.join("") || `<p class="ep-empty-line">${empty}</p>`}</div>`;
-        content = `${noticeLine("This report uses your recorded activity. Only teacher-reviewed results count as verified; finishing lessons and starting checks do not prove mastery.")}
+        registerDownload("learning-progress", () => learningReportDocument(report));
+        content = `<div class="ep-actions">${downloadButton("learning-progress")}</div>${noticeLine("This report uses your recorded activity. Only teacher-reviewed results count as verified; finishing lessons and starting checks do not prove mastery.")}
           ${learningStats(report.totals)}
           ${panel("Course progress", report.courses.length ? `<div class="ep-grid ep-grid-2">${report.courses.map((course) => `<article class="ep-item-card"><div class="ep-row-head"><h3>${escapeHtml(course.title)}</h3>${epBadge(course.subject)}</div>${epProgress(Number(course.completed_lessons), Number(course.lesson_count), `${course.completed_lessons} of ${course.lesson_count} lessons completed`)}<div class="ep-actions"><button class="ep-button ep-button-secondary" type="button" data-action="open-learning-course" data-course-id="${escapeHtml(course.id)}">Open course ${icon("arrow")}</button></div></article>`).join("")}</div>` : '<p class="ep-empty-line">You are not enrolled in a course yet.</p>', "", "course")}
           <div class="ep-split ep-panel-grid">

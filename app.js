@@ -49,6 +49,7 @@ import { enhancePublicPage } from "./client/components/public-motion.js";
 const studentAiRoutes = new Set(["tutor", "ai-assistant-lab", "tutor-agent-hub", "ai-learning-center"]);
 import { loadCurriculumOptions, curriculumPicker, pickerStateFrom, readCurriculumChoice, moveToNextClass } from "./client/components/curriculum-picker.js";
 import { learnerImportStrip } from "./client/components/learner-import.js";
+import { registerDownload, downloadButton, block } from "./client/components/document-download.js";
 import {
   readHomeschoolState, writeHomeschoolState, readHomeOperationsState, writeHomeOperationsState,
   homeOperationsId, homeOperationsAudit, homeOperationsFormValues,
@@ -2262,7 +2263,13 @@ async function renderOperationsAnalyticsPage(route = "analytics-overview") {
       ];
     const staff = ["admin", "system"].includes(currentApiUser()?.role);
     const looks = [["shield", "green"], ["chart", "blue"], ["clock", "orange"], ["clipboard-check", "purple"], ["book-open", "teal"]];
-    const content = epPage(`${growthSection}<div class="ep-notice ep-notice-line ep-tone-blue">${icon("chart")}<span>${isTenant ? escapeHtml(data.notice) : isEducator ? "These numbers come from the courses you created or are assigned to. They do not predict results, grades or mastery." : "These numbers come from your own saved activity. They do not predict results, grades or mastery."}</span></div>
+    registerDownload("analytics", () => ({
+      title,
+      subtitle: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }),
+      blocks: [block.table(["Measure", "Value"], cards.map(([value, label]) => [label, value ?? 0]), { primary: true })],
+      footer: "Counted from records saved in EduPilot. A zero means nothing has been recorded yet. These numbers do not predict results, grades or mastery.",
+    }));
+    const content = epPage(`<div class="ep-actions">${downloadButton("analytics")}</div>${growthSection}<div class="ep-notice ep-notice-line ep-tone-blue">${icon("chart")}<span>${isTenant ? escapeHtml(data.notice) : isEducator ? "These numbers come from the courses you created or are assigned to. They do not predict results, grades or mastery." : "These numbers come from your own saved activity. They do not predict results, grades or mastery."}</span></div>
       <div class="ep-grid ep-stats">${cards.map(([value, label], index) => epStat({ value, label, iconName: looks[index % looks.length][0], tone: looks[index % looks.length][1] })).join("")}</div>
       <section class="ep-panel">${panelHeader("What these numbers mean", "", "evidence")}<div class="ep-card ep-panel-body"><p>${isTenant ? "Values are calculated from records saved in this organization." : isEducator ? "Only learners actively enrolled in your courses are counted. The average shows a dash until an attempt has been reviewed." : "Only activity saved on this account is counted. A score shows a dash until there is something to average."} A zero means nothing has been recorded yet.</p>
         ${staff ? '<div class="ep-actions"><a class="ep-button ep-button-secondary" href="#analytics-studio">Open analytics detail</a><a class="ep-button ep-button-secondary" href="#audit-integrations">Open audit and backup tools</a></div>' : currentApiUser()?.role === "student" ? '<div class="ep-actions"><a class="ep-button ep-button-secondary" href="#progress">Open learning report</a></div>' : isEducator ? '<div class="ep-actions"><a class="ep-button ep-button-secondary" href="#teaching-progress">Open learner progress</a></div>' : ""}</div></section>`);
@@ -4891,6 +4898,16 @@ function renderParentReportSummary(rows, learnerCount) {
     </div>`;
 }
 
+registerDownload("schoolwork-report", () => ({
+  title: "Unofficial report card",
+  subtitle: "Educator-reviewed marks",
+  fileName: "EduPilot unofficial report card",
+  meta: [["Prepared", new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })]],
+  blocks: [block.table(["Learner", "Course", "Subject", "Schoolwork", "Type", "Score", "Out of", "Reviewed", "Educator feedback"], schoolworkReportRows.map((row) => [
+    row.learner_name, row.course_title, row.subject, row.title, row.kind, Number(row.score), Number(row.max_score), formatSchoolworkDate(row.reviewed_at), row.feedback || ""]), { primary: true })],
+  footer: "Reviewed marks are shown individually; no weighted average or official grade is calculated. This is not a certified transcript or an official school record.",
+}));
+
 function renderSchoolworkReport(rows, role) {
   schoolworkReportRows = rows;
   const grouped = new Map();
@@ -4915,7 +4932,7 @@ function renderSchoolworkReport(rows, role) {
   return epPage(`<div class="ep-notice ep-notice-line ep-tone-blue">${icon("shield")}<span>Unofficial report cards contain only educator-reviewed marks for learners you are authorized to view. They are not certified transcripts or official school records.</span></div>
     ${role === "parent" && rows.length ? renderParentReportSummary(rows, grouped.size) : ""}
     ${learnerReports || `<section class="ep-card ep-message"><h2>No reviewed marks yet</h2><p>${role === "parent" ? "Reviewed records for actively linked learners will appear here." : "Educator-reviewed marks will appear here. Unsubmitted and provisional work is excluded."}</p></section>`}
-    <div class="ep-actions"><button class="ep-button ep-button-secondary" type="button" data-action="schoolwork-download-report" ${rows.length ? "" : "disabled"}>${icon("download")} Download unofficial report CSV</button></div>`);
+    <div class="ep-actions">${downloadButton("schoolwork-report", { label: "Download report", disabled: !rows.length })}</div>`);
 }
 
 async function renderContentIntakePage(route) {
@@ -6009,17 +6026,6 @@ document.addEventListener("click", async (event) => {
       showDemoToast(`Unable to update assignment: ${error.message}`);
       actionButton.disabled = false;
     }
-    return;
-  }
-  if (action === "schoolwork-download-report") {
-    if (!schoolworkReportRows.length) return;
-    downloadDemoCsv("edupilot-unofficial-schoolwork-report.csv", [
-      ["Learner", "Course", "Subject", "Schoolwork", "Type", "Reviewed score", "Maximum score", "Reviewed at", "Educator feedback"],
-      ...schoolworkReportRows.map((row) => [
-        row.learner_name, row.course_title, row.subject, row.title, row.kind,
-        row.score, row.max_score, formatSchoolworkDate(row.reviewed_at), row.feedback || "",
-      ]),
-    ]);
     return;
   }
   if (action === "add-ai-recommendation") {

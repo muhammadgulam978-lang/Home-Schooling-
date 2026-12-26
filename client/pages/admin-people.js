@@ -1,8 +1,9 @@
 import { icon, escapeHtml, classText } from "../utils.js";
 import { epAvatar, epBadge, epStat } from "../components/ui-kit.js";
+import { registerDownload, downloadButton, block } from "../components/document-download.js";
 
 /* Admin and Super Admin people screens: Teachers, Tutors, Parents, Students.
-   Search, filters, sort, paging, CSV export, and per-row View profile,
+   Search, filters, sort, paging, export, and per-row View profile,
    Message and Suspend / Reactivate. */
 
 export const peopleRoutes = {
@@ -40,6 +41,29 @@ function queryString(route, extra = {}) {
 export function peopleQuery(route) {
   return `/api/admin/people?${queryString(route)}`;
 }
+
+// Reads the server's CSV of the whole filtered list (every page), which is also what the audit log records.
+function readCsv(text) {
+  const rows = [[]];
+  for (const [, quoted, plain, end] of text.replace(/^\uFEFF/, "").matchAll(/(?:"((?:[^"]|"")*)"|([^",\r\n]*))(,|\r?\n|$)/g)) {
+    rows.at(-1).push(quoted === undefined ? plain : quoted.replaceAll('""', '"'));
+    if (end !== ",") rows.push([]);
+  }
+  return rows.filter((row) => row.length > 1);
+}
+
+registerDownload("people", async ({ id: route }) => {
+  const response = await fetch(`/api/admin/people?${queryString(route, { format: "csv", page: "1" })}`, { credentials: "same-origin" });
+  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || "The list couldn't be loaded.");
+  const [head, ...rows] = readCsv(await response.text());
+  const day = (value) => (/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(value) ? new Date(value).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : value);
+  return {
+    title: peopleRoutes[route].title,
+    subtitle: `${rows.length} ${rows.length === 1 ? "account" : "accounts"} · ${new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}`,
+    fileName: `EduPilot ${peopleRoutes[route].title}`,
+    blocks: [block.table(head, rows.map((row) => row.map((value) => day(sourceLabels[value] || value))), { primary: true })],
+  };
+});
 
 const sourceLabels = {
   qr_code: "QR code", social_media: "Social media", referral: "Referral", direct: "Direct / other",
@@ -132,7 +156,7 @@ export function renderPeoplePage(route, data, { selfId, messageTargetId }) {
   return `<div class="ep-portal ep-people">
     <div class="ep-people-head">
       <p>${icon("shield")}<span>${scopeNote} · accounts are active as soon as the email is verified; no approval step.</span></p>
-      <a class="ep-button ep-button-secondary" href="/api/admin/people?${escapeHtml(queryString(route, { format: "csv", page: "1" }))}" download>${icon("download")}Export CSV</a>
+      ${downloadButton("people", { id: route, label: "Export list", disabled: !data.matchCount })}
     </div>
     <div class="ep-grid ep-stats">${stats}</div>
     <form class="ep-card ep-people-toolbar" data-form="people-filter" data-route="${escapeHtml(route)}" role="search">

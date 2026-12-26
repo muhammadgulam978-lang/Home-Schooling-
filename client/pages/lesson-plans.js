@@ -9,8 +9,9 @@ import { epBadge, epEmptyState, epLoadingState, epPage, epStat, epNotice, epAvat
 import { loadCurriculumOptions, curriculumOptions } from "../components/curriculum-picker.js";
 import {
   api, toast, currentRoute, role, isEducator, lessonTypeLabels, planBadge, objectiveInfo,
-  dayKey, weekStart, parseDay, addDays, formatWhen, formatDay, localInputValue, openPlan, openPlanEditor, openChapter, errorCard,
+  planStatusInfo, dayKey, weekStart, parseDay, addDays, formatWhen, formatDay, localInputValue, openPlan, openPlanEditor, openChapter, errorCard,
 } from "../components/learning-common.js";
+import { registerDownload, downloadButton, block } from "../components/document-download.js";
 
 export const lessonPlanRoutes = new Set(["lesson-plans", "lesson-plan", "lesson-plan-edit"]);
 
@@ -56,6 +57,89 @@ function defaultSteps(minutes = 40) {
 const chapterLine = (plan) => (plan.chapter
   ? `${plan.chapter.subject.name} · ${plan.chapter.grade.label} · Ch ${plan.chapter.number}: ${plan.chapter.title}`
   : plan.subjectName || "No chapter chosen");
+
+/* ================= Download ================= */
+
+const statusText = (plan) => (plan.isSample ? "Sample" : planStatusInfo[plan.status]?.[0] || plan.status);
+
+function planBlocks(plan) {
+  const homework = plan.homework;
+  return [
+    ...block.section("Objectives", block.list([...plan.objectives.map((item) => [item.code, item.text].filter(Boolean).join(" · ")), ...plan.customObjectives])),
+    ...block.section(`Steps · ${plan.steps.reduce((sum, step) => sum + step.minutes, 0)} min`,
+      block.list(plan.steps.map((step) => `${step.title} (${step.minutes} min)${step.detail ? `\n${step.detail}` : ""}`), true)),
+    ...block.section("Support", block.text(plan.support.struggle, "If they struggle"), block.text(plan.support.challenge, "To stretch them")),
+    ...block.section("Materials", block.list(plan.materials.map((item) => [item.label, item.url].filter(Boolean).join(": ")))),
+    ...block.section("Homework", homework ? block.text(homework.details || homework.title, homework.details ? homework.title : "") : null),
+    ...block.section("Tip for parents", block.text(plan.parentTip)),
+  ];
+}
+
+function outcomeBlocks(plan) {
+  if (plan.status !== "taught" || !plan.outcome) return [];
+  return block.section("How the lesson went",
+    block.text(plan.outcome.result === "well" ? "Went well" : "Needs another lesson"),
+    block.text(plan.outcome.parentNote, "Note for parents"),
+    block.table(["Learner", "Attendance", ...(plan.objectives.length ? ["Objective", "Result"] : [])], plan.learners.flatMap((learner) => {
+      const absent = learner.attendance === "absent";
+      const who = [learner.name, absent ? "Absent" : "Present"];
+      if (!plan.objectives.length || absent) return [who];
+      return plan.objectives.map((objective) => [...who, objective.text, objectiveInfo[learner.results[objective.id]]?.[0] || "Not marked"]);
+    })));
+}
+
+function planDocument(plan, { includePrivate = false } = {}) {
+  return {
+    title: plan.title,
+    subtitle: `Lesson plan · ${lessonTypeLabels[plan.lessonType]} · ${plan.durationMinutes} min`,
+    fileName: `Lesson plan - ${plan.title}`,
+    meta: [
+      ["Chapter", chapterLine(plan)],
+      ["When", plan.isSample ? "" : formatWhen(plan.scheduledAt)],
+      ["Learners", plan.learners.map((learner) => learner.name).join(", ")],
+      ["Planned by", plan.author.name || "EduPilot"],
+      ["Status", statusText(plan)],
+    ],
+    blocks: [...planBlocks(plan), ...outcomeBlocks(plan), ...(includePrivate ? block.section("Private notes", block.text(plan.privateNotes)) : [])],
+  };
+}
+
+const buildPlan = ({ includePrivate }) => planDocument(state.plan.plan, { includePrivate });
+buildPlan.hasPrivate = () => Boolean(state.plan?.mine && state.plan.plan.privateNotes);
+registerDownload("lesson-plan", buildPlan);
+
+const weekPlans = (plans, start) => plans.filter((plan) => plan.scheduledAt && plan.status !== "cancelled"
+  && new Date(plan.scheduledAt) >= start && new Date(plan.scheduledAt) < addDays(start, 7));
+const filteredPlans = (plans) => plans.filter((plan) => (!state.filterStatus || plan.status === state.filterStatus)
+  && (!state.filterLearner || plan.learners.some((learner) => String(learner.id) === state.filterLearner)));
+
+// Exports the plans on the open tab: one table, then each plan in full.
+const fullPlansInExport = 100;
+registerDownload("lesson-plans", () => {
+  const start = state.week ? parseDay(state.week) : weekStart();
+  const all = state.list.plans;
+  const plans = (state.tab === "week" ? weekPlans(all, start) : state.tab === "list" ? filteredPlans(all) : [...all])
+    .sort((a, b) => new Date(a.scheduledAt || 0) - new Date(b.scheduledAt || 0));
+  if (!plans.length) throw new Error("There are no lesson plans to export here.");
+  const range = state.tab === "week" ? `Week of ${formatDay(start, { day: "numeric", month: "long", year: "numeric" })}` : tabsFor().find(([key]) => key === state.tab)[1];
+  return {
+    title: "Lesson plans",
+    subtitle: range,
+    fileName: `Lesson plans - ${range}`,
+    meta: [["Plans", String(plans.length)]],
+    blocks: [
+      block.table(["When", "Lesson", "Subject and chapter", "Type", "Minutes", "Learners", "Status", "Planned by"], plans.map((plan) => [
+        plan.isSample ? "" : formatWhen(plan.scheduledAt), plan.title, chapterLine(plan), lessonTypeLabels[plan.lessonType], plan.durationMinutes,
+        plan.learners.map((learner) => learner.name).join(", "), statusText(plan), plan.author.name || "EduPilot"]), { primary: true }),
+      ...plans.slice(0, fullPlansInExport).flatMap((plan, index) => {
+        const [first, ...rest] = planBlocks(plan);
+        const line = [chapterLine(plan), plan.isSample ? "" : formatWhen(plan.scheduledAt)].filter(Boolean).join(" · ");
+        return first ? [block.heading(`${index + 1}. ${plan.title}`), block.text(line), first, ...rest] : [];
+      }),
+    ],
+    footer: plans.length > fullPlansInExport ? `The table lists all ${plans.length} plans. Full details are included for the first ${fullPlansInExport}.` : "",
+  };
+});
 
 /* ================= List ================= */
 
@@ -115,8 +199,7 @@ function weekView(plans) {
 
 function listView(plans) {
   const learners = [...new Map(plans.flatMap((plan) => plan.learners || []).map((learner) => [learner.id, learner])).values()];
-  const shown = plans.filter((plan) => (!state.filterStatus || plan.status === state.filterStatus)
-    && (!state.filterLearner || plan.learners.some((learner) => String(learner.id) === state.filterLearner)));
+  const shown = filteredPlans(plans);
   return `<section class="ep-card lp-filters">
       <label class="ep-field"><span>Status</span><select data-lp-filter="status"><option value="">All</option>${["draft", "scheduled", "missed", "taught", "cancelled"].map((status) => `<option value="${status}" ${state.filterStatus === status ? "selected" : ""}>${status === "missed" ? "Needs rescheduling" : status[0].toUpperCase() + status.slice(1)}</option>`).join("")}</select></label>
       ${learners.length > 1 ? `<label class="ep-field"><span>Learner</span><select data-lp-filter="learner"><option value="">All learners</option>${learners.map((learner) => `<option value="${learner.id}" ${state.filterLearner === String(learner.id) ? "selected" : ""}>${escapeHtml(learner.name)}</option>`).join("")}</select></label>` : ""}
@@ -154,7 +237,8 @@ function renderList() {
   const body = tab === "week" ? weekView(plans) : tab === "list" ? listView(plans) : tab === "samples" ? samplesView(plans) : academyView(state.list);
   return `<nav class="lh-bar ep-card" aria-label="Lesson plan views">
       <div class="lh-tabs">${tabs.map(([key, label, iconName]) => `<button class="lh-tab ${key === tab ? "is-active" : ""}" type="button" data-lp-tab="${key}" ${key === tab ? 'aria-current="page"' : ""}>${icon(iconName)}${label}</button>`).join("")}</div>
-      ${canAuthor() && (tab !== "academy") ? `<button class="ep-button ep-button-primary" type="button" data-lp-new>${icon("plus")}${role() === "system" ? "New sample plan" : "New lesson plan"}</button>` : ""}
+      <div class="cl-actions">${plans.length ? downloadButton("lesson-plans", { label: "Export plans" }) : ""}
+      ${canAuthor() && (tab !== "academy") ? `<button class="ep-button ep-button-primary" type="button" data-lp-new>${icon("plus")}${role() === "system" ? "New sample plan" : "New lesson plan"}</button>` : ""}</div>
     </nav>
     ${stats}
     ${plans.some((plan) => plan.status === "missed") && tab !== "samples" && tab !== "academy" ? epNotice("Some lessons need rescheduling", "They weren't marked as taught after their time. Open each one to reschedule it, or mark it as taught.", { iconName: "triangle-alert", tone: "orange" }) : ""}
@@ -307,8 +391,9 @@ function renderPlan() {
         <li>${icon("user-round")}Planned by ${escapeHtml(plan.author.name || "EduPilot")}</li>
         ${plan.liveClass ? `<li>${icon("video")}<a href="#live-classes">${escapeHtml(plan.liveClass.title)}</a></li>` : ""}
       </ul>
-      ${mine ? `<div class="lp-hero-actions">${authorActions(plan)}</div>` : ""}
-      ${!mine && plan.isSample && canAuthor() ? `<div class="lp-hero-actions"><button class="ep-button ep-button-primary" type="button" data-lp-copy="${plan.id}">${icon("plus")}Use this plan</button></div>` : ""}
+      <div class="lp-hero-actions">${mine ? authorActions(plan) : ""}
+        ${!mine && plan.isSample && canAuthor() ? `<button class="ep-button ep-button-primary" type="button" data-lp-copy="${plan.id}">${icon("plus")}Use this plan</button>` : ""}
+        ${downloadButton("lesson-plan")}</div>
     </section>
     ${scheduleForm(plan)}
     ${outcomeSection(plan)}

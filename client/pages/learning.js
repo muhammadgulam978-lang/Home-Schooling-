@@ -3,7 +3,7 @@
 //   learn-chapter   one chapter: Book · Learn · Practice · From my teacher
 //   learning-week   one weekly calendar per learner (lessons, study plans, homework, live classes)
 //   learning-map    syllabus map: chapter and objective status per subject
-//   learning-report printable monthly or term report
+//   learning-report monthly or term report, with download
 // Server: curriculum-learning-routes.js. Styles: client/styles/learning.css.
 import { icon, escapeHtml, classText } from "../utils.js";
 import { epBadge, epEmptyState, epLoadingState, epPage, epStat, epNotice } from "../components/ui-kit.js";
@@ -13,6 +13,7 @@ import {
   dayKey, weekStart, parseDay, addDays, formatWhen, formatDay, openChapter, openSubject, openPlan, openPlanEditor, errorCard,
 } from "../components/learning-common.js";
 import { addMaterialFor } from "./materials.js";
+import { registerDownload, downloadButton, block } from "../components/document-download.js";
 
 export const learningRoutes = new Set(["learn-subject", "learn-chapter", "learning-week", "learning-map", "learning-report"]);
 
@@ -31,7 +32,7 @@ const state = {
 const titles = {
   "learning-week": () => [role() === "student" ? "My week" : "Learning week", "LESSONS · STUDY PLANS · HOMEWORK · LIVE CLASSES"],
   "learning-map": () => [role() === "student" ? "My syllabus" : "Syllabus map", "CHAPTERS · OBJECTIVES · PROGRESS"],
-  "learning-report": () => ["Progress report", "MONTH OR TERM · PRINTABLE"],
+  "learning-report": () => ["Progress report", "MONTH OR TERM · VIEW AND DOWNLOAD"],
   "learn-subject": () => ["Subject", "CHAPTERS · NOTES · PRACTICE"],
   "learn-chapter": () => ["Chapter", "BOOK · LEARN · PRACTICE · FROM MY TEACHER"],
 };
@@ -252,6 +253,28 @@ async function showMap({ quiet = false } = {}) {
 
 const objectiveWords = { met: "Met", partly: "Partly", not_yet: "Not yet" };
 
+function reportDocument(data) {
+  const { summary, learner, academic } = data;
+  return {
+    title: `Progress report · ${learner.name}`,
+    subtitle: data.period.label,
+    fileName: `Progress report - ${learner.name} - ${data.period.label}`,
+    meta: [["Learner", learner.name], ["Class", [classText(academic.grade), academic.board, academic.medium && `${academic.medium} medium`].filter(Boolean).join(" · ")],
+      ["Prepared", new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })]],
+    blocks: [
+      block.stats([["Chapters covered", summary.chaptersCovered], ["Lessons taught", summary.lessonsTaught], ["Lessons attended", summary.attended], ["Objectives met", summary.objectivesMet],
+        ["Still working on", summary.objectivesWorking], ["Practice average", summary.practiceAverage === null ? "–" : `${summary.practiceAverage}%`]]),
+      summary.lessonsMissed ? block.text(`${summary.lessonsMissed} planned lesson${summary.lessonsMissed === 1 ? " was" : "s were"} not taught this period.`) : null,
+      ...block.section("Syllabus so far", block.table(["Subject", "Chapters", "Mastered", "Practised", "Taught", "Not started"], data.subjects.map((subject) => [subject.name, subject.total, subject.counts.mastered, subject.counts.practised, subject.counts.taught, subject.counts.not_started]))),
+      ...block.section("Chapters covered this period", block.table(["Subject", "Chapter", "Title"], data.chapters.map((chapter) => [chapter.subject, chapter.number, chapter.title]))),
+      ...block.section("Practice", block.table(["Subject", "Quizzes taken", "Average score"], data.practice.map((row) => [row.subject, row.attempts, `${row.average}%`]))),
+      ...block.section("Learning objectives", block.table(["Subject", "Objective", "Result"], data.objectives.map((row) => [row.subject, [row.code, row.text].filter(Boolean).join(" "), objectiveWords[row.status]]))),
+      ...block.section("Notes from teachers", block.table(["Date", "Lesson", "Teacher", "Note"], data.teacherNotes.map((note) => [note.date ? new Date(note.date).toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "", note.title, note.author || "", note.note]))),
+    ],
+    footer: "EduPilot · Learn and Practice content is written by EduPilot, not copied from textbooks.",
+  };
+}
+
 function renderReport(data, learners, learnerId) {
   const summary = data.summary;
   const table = (head, rows) => `<table class="ep-table lr-table"><thead><tr>${head.map((cell) => `<th scope="col">${cell}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
@@ -262,7 +285,7 @@ function renderReport(data, learners, learnerId) {
         <button type="button" class="${state.reportPeriod === "term" ? "is-active" : ""}" data-lr-period="term">Term</button>
       </div>
       <label class="ep-field lr-month"><span>${state.reportPeriod === "term" ? "Any month in the term" : "Month"}</span><input type="month" value="${state.reportMonth}" data-lr-month></label>
-      <button class="ep-button ep-button-primary" type="button" data-lr-print>${icon("download")}Print or save as PDF</button>
+      ${downloadButton("learning-report", { tone: "primary" })}
     </section>
     <article class="ep-card lr-report" aria-label="Progress report">
       <header class="lr-head">
@@ -303,6 +326,7 @@ async function showReport({ quiet = false } = {}) {
     if (!learnerId) return shell(route, noLearner());
     const data = await api(`/api/progress/report?learnerId=${learnerId}&period=${state.reportPeriod}&date=${state.reportMonth}`);
     if (currentRoute() !== route) return;
+    registerDownload("learning-report", () => reportDocument(data));
     shell(route, renderReport(data, learners, learnerId));
   } catch (error) {
     if (currentRoute() === route) shell(route, errorCard("Report unavailable", error));
@@ -580,7 +604,6 @@ document.addEventListener("click", (event) => {
     state.reportPeriod = data.lrPeriod;
     return void showReport();
   }
-  if ("lrPrint" in data) return window.print();
   if (data.lcBook) {
     state.bookId = data.lcBook;
     return shell("learn-subject", renderSubject(state.data), state.data.subject.name);

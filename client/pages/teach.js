@@ -12,8 +12,9 @@ import {
   loadLearners, forgetLearners, chosenLearner, chooseLearner, learnerPicker, noTaughtChildren,
   goalBadge, levelBadge, formatDay, formatWhen, formatTime, minutesText, todayKey, formObject, busy,
 } from "../components/teach-common.js";
-import { planRoutes, renderPlanPage, lessonDoneModal, logActivityModal, quickLessonModal } from "./teach-plan.js";
-import { recordRoutes, renderRecordsPage, renderReportBody } from "./teach-records.js";
+import { planRoutes, renderPlanPage, learningPlanDocument, lessonDoneModal, logActivityModal, quickLessonModal } from "./teach-plan.js";
+import { recordRoutes, renderRecordsPage, renderReportBody, reportDocument } from "./teach-records.js";
+import { registerDownload, downloadButton } from "../components/document-download.js";
 
 const ownRoutes = new Set(["teach-today", "teach-setup", "teach-help", "teach-shared", "teach-help-admin", "teach-my-checks"]);
 export const teachRoutes = new Set([...ownRoutes, ...planRoutes, ...recordRoutes]);
@@ -379,13 +380,20 @@ views["teach-help-admin"] = (data) => {
 
 /* ================= Shared by families (teacher) ================= */
 
+registerDownload("shared-plan", ({ id }) => {
+  const plan = state.data.plans.find((item) => String(item.id) === id);
+  return learningPlanDocument(plan, plan.learner?.name || "Learner");
+});
+registerDownload("shared-report", ({ id }) => reportDocument(state.data.reports.find((item) => String(item.id) === id).report));
+
 function sharedPlan(plan) {
   const achieved = plan.goals.filter((goal) => goal.status === "achieved").length;
   const subjects = [...new Set(plan.goals.map((goal) => goal.subjectName))];
   return `<article class="ep-card th-shared-plan">
     <header class="cl-row"><div class="cl-grow"><p class="cl-eyebrow">${escapeHtml(plan.learner?.name || "Learner")}</p><h3>${escapeHtml(plan.title)}</h3>
       <small class="cl-muted">${escapeHtml(formatDay(plan.startDate))} – ${escapeHtml(formatDay(plan.endDate))} · ${achieved} of ${plan.goals.length} goals achieved</small></div>
-      ${epBadge(plan.status === "active" ? "Active" : "Archived", plan.status === "active" ? "green" : "slate")}</header>
+      ${epBadge(plan.status === "active" ? "Active" : "Archived", plan.status === "active" ? "green" : "slate")}
+      ${plan.goals.length ? downloadButton("shared-plan", { id: plan.id, small: true }) : ""}</header>
     ${subjects.length ? subjects.map((subject) => `<h4 class="th-subhead">${escapeHtml(subject)}</h4><ul class="th-list">${plan.goals.filter((goal) => goal.subjectName === subject).map((goal) => `<li><span class="th-grow"><strong>${escapeHtml(goal.title)}</strong><small>${goal.targetDate ? `By ${escapeHtml(formatDay(goal.targetDate))}` : "No target date"}${goal.notes ? ` · ${escapeHtml(goal.notes)}` : ""}</small></span>${goalBadge(goal.status)}</li>`).join("")}</ul>`).join("") : '<p class="cl-muted">No goals yet.</p>'}
     ${commentsBlock(plan)}
   </article>`;
@@ -400,7 +408,7 @@ export function commentsBlock(plan) {
 views["teach-shared"] = (data) => `${hero("users", "Shared by families", "Learning plans and reports that parents of your learners shared with you. Comment on a plan to help the family.")}
   <div class="ep-card lh-bar"><div class="lh-tabs">${[["plans", `Plans (${data.plans.length})`, "target"], ["reports", `Reports (${data.reports.length})`, "chart"]].map(([key, label, iconName]) => `<button class="lh-tab ${(state.tab === "reports" ? "reports" : "plans") === key ? "is-active" : ""}" type="button" data-th-tab="${key}">${icon(iconName)}${label}</button>`).join("")}</div></div>
   ${state.tab === "reports"
-    ? data.reports.length ? data.reports.map((item) => `<section class="ep-card th-shared-report"><p class="cl-eyebrow">Shared by ${escapeHtml(item.sharedBy)} · ${escapeHtml(formatWhen(item.at))}</p>${renderReportBody(item.report)}</section>`).join("")
+    ? data.reports.length ? data.reports.map((item) => `<section class="ep-card th-shared-report"><div class="cl-row"><p class="cl-eyebrow cl-grow">Shared by ${escapeHtml(item.sharedBy)} · ${escapeHtml(formatWhen(item.at))}</p>${downloadButton("shared-report", { id: item.id, small: true })}</div>${renderReportBody(item.report)}</section>`).join("")
       : epEmptyState({ title: "No reports shared yet", text: "When a parent shares a weekly, term or yearly report with you, it appears here." })
     : data.plans.length ? data.plans.map(sharedPlan).join("")
       : epEmptyState({ title: "No plans shared yet", text: "When a parent shares their child's learning plan with you, it appears here so you can comment." })}`;

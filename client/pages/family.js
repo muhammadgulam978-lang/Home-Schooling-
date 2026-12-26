@@ -3,6 +3,7 @@ import { currentApiUser, currentApiUserId } from "../session.js";
 import { learningServiceError, renderLearningStudyPlan } from "./student.js";
 import { formatPublicPlanPrice, formatInvoiceStatus, invoiceStatusClass, publicPageData, editablePublicPageRoutes } from "./public.js";
 import { publicPageLinks } from "../components/site-shell.js";
+import { registerDownload, downloadButton, block } from "../components/document-download.js";
 import {
   epActionCard, epAvatar, epBadge, epEmptyState, epIconBadge, epLoadingState, epMetaChips, epNotice, epPage, epProgress, epRecord, epStat, epWave,
 } from "../components/ui-kit.js";
@@ -203,6 +204,24 @@ export function renderFamilyLearningInsights(data = {}) {
     <p class="ep-caption">Assessment scores remain provisional until an assigned educator completes review. These counts are descriptive only and do not determine learner ability or progress.</p></div></section>`;
 }
 
+function familyInsightsDocument(data) {
+  const learners = data.learners || [];
+  const when = (value) => (value && !Number.isNaN(new Date(value).getTime()) ? new Date(value).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }) : "None recorded");
+  return {
+    title: "Family learning insights",
+    subtitle: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }),
+    blocks: learners.flatMap((learner) => [
+      block.heading(learner.learnerName),
+      block.table(["What", "Now"], [
+        ["Lessons completed", `${learner.completedLessons} of ${learner.availableLessons}`], ["Active courses", learner.enrolledCourses], ["Last learning activity", when(learner.lastLearningActivity)],
+        ["Active family goals", learner.activeGoals], ["Goals past review date", learner.overdueGoals], ["Published assignments and exams", learner.assignedSchoolwork],
+        ["Assessment attempts reviewed", learner.reviewedAssessments], ["Assessment attempts awaiting review", learner.pendingAssessments],
+        ["Academic plans", learner.academicPlans], ["Learning resources", learner.learningResources], ["Family submissions", learner.sharedRecords]]),
+    ]),
+    footer: "Assessment scores remain provisional until an assigned educator completes review. These counts are descriptive only and do not determine learner ability or progress.",
+  };
+}
+
 export async function renderFamilyInsightsService() {
   const app = document.querySelector("#app");
   const route = "family-insights";
@@ -215,7 +234,8 @@ export async function renderFamilyInsightsService() {
   try {
     const data = await window.edupilotApi.request("/api/family/insights");
     if (window.location.hash.slice(1) !== route) return;
-    app.innerHTML = window.appShared.renderShell(epPage(renderFamilyLearningInsights(data)), title, "PRIVATE FAMILY DATA · LIVE SCHOOLWORK AND ASSESSMENTS");
+    registerDownload("family-insights", () => familyInsightsDocument(data));
+    app.innerHTML = window.appShared.renderShell(epPage(`${data.learners?.length ? `<div class="ep-actions">${downloadButton("family-insights")}</div>` : ""}${renderFamilyLearningInsights(data)}`), title, "PRIVATE FAMILY DATA · LIVE SCHOOLWORK AND ASSESSMENTS");
   } catch (error) {
     if (window.location.hash.slice(1) !== route) return;
     app.innerHTML = window.appShared.renderShell(epPage(`<section class="ep-card ep-message"><h2>Family insights unavailable</h2><p role="alert">${escapeHtml(error.message)}</p></section>`), title, "PRIVATE FAMILY DATA");

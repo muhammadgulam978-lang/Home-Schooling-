@@ -5,6 +5,7 @@
 import { icon, escapeHtml, classText } from "../utils.js";
 import { epEmptyState, epLoadingState, epPage, epStat, epAvatar, epBadge } from "../components/ui-kit.js";
 import { api, currentRoute, role, chooseLearner, openChapter, openPlanEditor, errorCard, objectiveInfo } from "../components/learning-common.js";
+import { registerDownload, downloadButton, block } from "../components/document-download.js";
 
 export const curriculumInsightRoutes = new Set(["teaching-progress", "curriculum-coverage"]);
 
@@ -49,7 +50,19 @@ async function showTeacher() {
     if (currentRoute() !== route) return;
     const learners = data.learners;
     const total = (key) => learners.reduce((sum, learner) => sum + learner.lessons[key], 0);
-    shell(route, learners.length ? `<div class="ep-grid ep-stats lh-stats">
+    registerDownload("teaching-progress", () => ({
+      title: "Learner progress",
+      subtitle: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }),
+      blocks: [
+        block.stats([["Learners", learners.length], ["Lessons scheduled", total("scheduled")], ["Lessons taught", total("taught")], ["Need rescheduling", total("missed")]]),
+        ...block.section("Learners", block.table(["Learner", "Class", "Scheduled", "Taught", "Needs rescheduling", "Practice (60 days)", "Quizzes"], learners.map((learner) => [
+          learner.name, [classText(learner.grade), learner.board].filter(Boolean).join(" · "), learner.lessons.scheduled, learner.lessons.taught, learner.lessons.missed,
+          learner.practice.average === null ? "" : `${learner.practice.average}%`, learner.practice.attempts]))),
+        ...block.section("To work on", block.table(["Learner", "Subject", "Chapter", "Objective", "Result"], learners.flatMap((learner) => learner.needsHelp.flatMap((chapter) => chapter.objectives.map((objective) => [
+          learner.name, chapter.subject, `${chapter.number}: ${chapter.title}`, objective.text, objectiveInfo[objective.status][0]]))))),
+      ],
+    }));
+    shell(route, learners.length ? `<div class="ep-actions">${downloadButton("teaching-progress")}</div><div class="ep-grid ep-stats lh-stats">
         ${epStat({ value: String(learners.length), label: learners.length === 1 ? "Learner" : "Learners", iconName: "users", tone: "blue" })}
         ${epStat({ value: String(total("scheduled")), label: "Lessons scheduled", iconName: "calendar", tone: "teal" })}
         ${epStat({ value: String(total("taught")), label: "Lessons taught", iconName: "circle-check", tone: "green" })}
@@ -70,7 +83,17 @@ async function showCoverage() {
     const data = await api(`/api/progress/coverage${state.allAcademies ? "?all=1" : ""}`);
     if (currentRoute() !== route) return;
     const plansTaught = data.teachers.reduce((sum, row) => sum + row.taught, 0);
-    shell(route, `${role() === "system" ? `<section class="ep-card lr-controls"><label class="cl-switch"><input type="checkbox" data-li-all ${state.allAcademies ? "checked" : ""}><span></span>All academies</label></section>` : ""}
+    registerDownload("curriculum-coverage", () => ({
+      title: "Curriculum coverage",
+      subtitle: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }),
+      meta: role() === "system" ? [["Showing", state.allAcademies ? "All academies" : "This academy"]] : [],
+      blocks: [
+        block.stats([["Learners on library subjects", data.learnersCounted], ["Subjects being studied", data.coverage.length], ["People planning lessons", data.teachers.length], ["Lessons taught", plansTaught]]),
+        ...block.section("Syllabus covered", block.table(["Board", "Class", "Subject", "Learners", "Chapters", "Covered"], data.coverage.map((row) => [row.board, row.grade, row.subject, row.learners, row.chapters, `${row.percent}%`]))),
+        ...block.section("Lesson plans by teacher", block.table(["Name", "Role", "Drafts", "Scheduled", "Taught", "Needs rescheduling", "Cancelled"], data.teachers.map((row) => [row.name, row.role, row.draft, row.scheduled, row.taught, row.missed, row.cancelled]))),
+      ],
+    }));
+    shell(route, `<div class="ep-actions">${downloadButton("curriculum-coverage")}</div>${role() === "system" ? `<section class="ep-card lr-controls"><label class="cl-switch"><input type="checkbox" data-li-all ${state.allAcademies ? "checked" : ""}><span></span>All academies</label></section>` : ""}
       <div class="ep-grid ep-stats lh-stats">
         ${epStat({ value: String(data.learnersCounted), label: "Learners on library subjects", iconName: "graduation-cap", tone: "blue" })}
         ${epStat({ value: String(data.coverage.length), label: "Subjects being studied", iconName: "book-open", tone: "teal" })}

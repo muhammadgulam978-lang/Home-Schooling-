@@ -12,6 +12,7 @@ import {
   dayKey, todayKey, parseDay, addDays, mondayOf, formatDay, formatTime, formatWhen, minutesText, localInputValue,
   formObject, busy, subjectField,
 } from "../components/teach-common.js";
+import { registerDownload, downloadButton, block } from "../components/document-download.js";
 
 export const planRoutes = new Set(["teach-plan", "teach-timetable", "teach-learner-plans"]);
 
@@ -57,6 +58,51 @@ export async function renderPlanPage(route, { quiet = false } = {}) {
   }
   teachShell(title, subtitle, route === "teach-timetable" ? timetableView() : planView());
 }
+
+/* ================= Download ================= */
+
+// Used for the parent's plan, the teacher's Learner plans and "Shared by families".
+export function learningPlanDocument(plan, learnerName, ownerOf = () => "") {
+  const achieved = plan.goals.filter((goal) => goal.status === "achieved").length;
+  const subjects = [...new Set(plan.goals.map((goal) => goal.subjectName))];
+  return {
+    title: plan.title,
+    subtitle: `Learning plan · ${learnerName}`,
+    fileName: `Learning plan - ${learnerName} - ${plan.title}`,
+    meta: [
+      ["Learner", learnerName],
+      ["Dates", `${formatDay(plan.startDate)} – ${formatDay(plan.endDate)}`],
+      ["Made by", plan.createdBy || ""],
+      ["Taught by", subjects.map((subject) => [subject, ownerOf(subject)]).filter(([, owner]) => owner).map(([subject, owner]) => `${subject}: ${owner}`).join("\n")],
+    ],
+    blocks: [
+      block.stats([["Goals achieved", `${achieved} of ${plan.goals.length}`], ["Subjects", subjects.length]]),
+      ...block.section("Goals", block.table(["Subject", "Goal", "Target date", "Chapter", "Status", "Notes"], subjects.flatMap((subject) => plan.goals
+        .filter((goal) => goal.subjectName === subject)
+        .map((goal) => [subject, goal.title, goal.targetDate ? formatDay(goal.targetDate) : "", goal.chapter ? String(goal.chapter.number) : "", (goalStatusInfo[goal.status] || goalStatusInfo.not_started)[0], goal.notes || ""])), { primary: true })),
+    ],
+  };
+}
+
+registerDownload("learning-plan", () => learningPlanDocument(chosenPlan(), state.learner.name, (subject) => {
+  const owner = state.subjects.find((item) => item.name.toLowerCase() === subject.toLowerCase())?.owner;
+  return owner ? owner.name || (owner.who === "parent" ? "Parent" : "") : "";
+}));
+
+registerDownload("teach-timetable", () => {
+  const end = dayKey(addDays(parseDay(state.weekStart), 6));
+  const items = weekItems().filter((item) => itemDay(item)).sort((a, b) => itemDay(a).localeCompare(itemDay(b)) || String(a.at || "").localeCompare(String(b.at || "")));
+  if (!items.length) throw new Error("Nothing is planned this week.");
+  const range = `${formatDay(state.weekStart, { day: "numeric", month: "short" })} – ${formatDay(end)}`;
+  return {
+    title: `Weekly timetable · ${state.learner.name}`,
+    subtitle: range,
+    fileName: `Timetable - ${state.learner.name} - ${state.weekStart}`,
+    blocks: [block.table(["Day", "Time", "Type", "What", "Details", "Status"], items.map((item) => [
+      formatDay(itemDay(item), { weekday: "short", day: "numeric", month: "short" }), formatTime(item.at), (kindInfo[item.kind] || kindInfo.lesson)[0],
+      item.title, item.detail || "", itemStatus(item)?.[0] || ""]), { primary: true })],
+  };
+});
 
 /* ================= Learning plan ================= */
 
@@ -156,6 +202,7 @@ function planView() {
         <div class="cl-actions">
           ${can.addGoal ? `<button class="ep-button ep-button-primary" type="button" data-th-goal-new>${icon("plus")}Add goal</button>` : ""}
           ${can.suggest ? `<button class="ep-button ep-button-secondary" type="button" data-th-suggest>${icon("sparkles")}Suggest weekly pace</button>` : ""}
+          ${plan.goals.length ? downloadButton("learning-plan") : ""}
           ${can.share ? `<button class="ep-button ep-button-secondary" type="button" data-th-plan-share>${icon("users")}Share with a teacher</button>` : ""}
           ${menu ? `<details class="th-menu"><summary class="ep-icon-button" aria-label="More for this plan">${icon("more")}</summary><div class="th-menu-list">${menu}</div></details>` : ""}
         </div></div>
@@ -289,16 +336,34 @@ const kindInfo = {
   log: ["Activity", "green", "clock"],
 };
 
+// The week's items: planned ones, activities, and lessons that were skipped (a cancelled lesson leaves the week).
+function weekItems() {
+  return [
+    ...(state.week || []),
+    ...state.log.filter((entry) => !entry.planId || !findLesson(entry.planId)).map((entry) => ({ kind: "log", id: entry.id, title: entry.title, day: entry.day, minutes: entry.minutes, status: entry.status, detail: entry.subjectName })),
+  ];
+}
+
+// [label, tone, icon] shown on the card and in the download, or null when there is nothing to say yet.
+function itemStatus(item) {
+  const logged = item.kind === "lesson" ? state.log.find((entry) => entry.planId === item.id) : null;
+  if (logged) return logged.status === "skipped" ? ["Skipped", "orange"] : [`Done · ${minutesText(logged.minutes)}`, "green", "check"];
+  if (item.kind === "lesson") return item.status === "taught" ? ["Taught", "green", "check"] : item.status === "missed" ? ["Needs rescheduling", "orange"] : null;
+  if (item.kind === "homework") {
+    const label = item.status === "graded" ? "Checked" : item.status === "submitted" ? "Handed in" : item.status === "needs_revision" ? "Try again" : "Not handed in";
+    return [label, item.status === "graded" ? "green" : "orange"];
+  }
+  if (item.kind === "log") return item.status === "skipped" ? ["Skipped", "orange"] : [minutesText(item.minutes), "green"];
+  return null;
+}
+
 function weekItem(item) {
   const [label, tone, iconName] = kindInfo[item.kind] || kindInfo.lesson;
   const mine = item.kind === "lesson" && item.plan?.author?.id === currentApiUser()?.id;
   const logged = item.kind === "lesson" ? state.log.find((entry) => entry.planId === item.id) : null;
   const movable = mine && ["scheduled", "missed"].includes(item.status) && !logged;
-  const status = logged
-    ? logged.status === "skipped" ? epBadge("Skipped", "orange") : epBadge(`Done · ${minutesText(logged.minutes)}`, "green", "check")
-    : item.kind === "lesson" ? (item.status === "taught" ? epBadge("Taught", "green", "check") : item.status === "missed" ? epBadge("Needs rescheduling", "orange") : "")
-      : item.kind === "homework" ? epBadge(item.status === "graded" ? "Checked" : item.status === "submitted" ? "Handed in" : item.status === "needs_revision" ? "Try again" : "Not handed in", item.status === "graded" ? "green" : "orange")
-        : item.kind === "log" ? epBadge(item.status === "skipped" ? "Skipped" : minutesText(item.minutes), item.status === "skipped" ? "orange" : "green") : "";
+  const shownStatus = itemStatus(item);
+  const status = shownStatus ? epBadge(...shownStatus) : "";
   return `<article class="lw-item th-week-item ep-tone-${tone} ${movable ? "is-movable" : ""} ${item.status === "missed" && !logged ? "is-missed" : ""}" ${movable ? `draggable="true" data-th-drag="${item.id}"` : ""}>
     <span class="lw-item-top">${icon(iconName)}${label}${item.at ? `<time>${formatTime(item.at)}</time>` : ""}</span>
     <strong>${escapeHtml(item.title)}</strong>
@@ -318,11 +383,7 @@ function timetableView() {
   const start = parseDay(state.weekStart);
   const end = addDays(start, 6);
   const days = Array.from({ length: 7 }, (_, index) => dayKey(addDays(start, index)));
-  const items = [
-    ...(state.week || []),
-    // Activities, plus lessons that were skipped (a cancelled lesson leaves the week).
-    ...state.log.filter((entry) => !entry.planId || !findLesson(entry.planId)).map((entry) => ({ kind: "log", id: entry.id, title: entry.title, day: entry.day, minutes: entry.minutes, status: entry.status, detail: entry.subjectName })),
-  ];
+  const items = weekItems();
   const doneMinutes = state.log.filter((entry) => entry.status === "done").reduce((sum, entry) => sum + entry.minutes, 0);
   const weekEnd = dayKey(end);
   const dueGoals = state.goals.filter((goal) => goal.status !== "achieved" && goal.targetDate && goal.targetDate >= state.weekStart && goal.targetDate <= weekEnd
@@ -337,7 +398,8 @@ function timetableView() {
         <button class="ep-button ep-button-secondary" type="button" data-th-week="0">This week</button>
       </div>
       <div class="cl-actions">${learnerPicker(state.learners, learner)}
-        <button class="ep-button ep-button-secondary" type="button" data-th-log-new>${icon("clock")}Log activity</button></div>
+        <button class="ep-button ep-button-secondary" type="button" data-th-log-new>${icon("clock")}Log activity</button>
+        ${items.length ? downloadButton("teach-timetable") : ""}</div>
     </section>
     <p class="cl-muted th-note">${icon("clock")}Logged this week: <b>${minutesText(doneMinutes)}</b> · Taught lessons count in reports too.</p>
     ${dueGoals.length ? `<section class="ep-card th-due"><h4 class="th-subhead">${icon("target")}From your plan this week</h4><ul class="th-list">${dueGoals.map((goal) => `<li><span class="th-grow"><strong>${escapeHtml(goal.title)}</strong><small>${escapeHtml(goal.subjectName)} · by ${escapeHtml(formatDay(goal.targetDate))}</small></span>${goalBadge(goal.status)}<button class="ep-button ep-button-secondary" type="button" data-th-goal-lesson="${goal.id}">${icon("plus")}Add to timetable</button></li>`).join("")}</ul></section>` : ""}

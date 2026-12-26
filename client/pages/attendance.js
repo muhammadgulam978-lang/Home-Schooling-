@@ -8,6 +8,7 @@ import {
   loadLearners, chosenLearner, chooseLearner, learnerPicker, dayKey, todayKey, parseDay, addDays, mondayOf, formatDay, formatTime,
   minutesText, busy,
 } from "../components/teach-common.js";
+import { registerDownload, downloadButton, block } from "../components/document-download.js";
 
 export const attendanceRoutes = new Set(["timetable-attendance"]);
 
@@ -168,8 +169,7 @@ function attendanceView() {
         <button class="ep-button ep-button-secondary" type="button" data-at-month="0">This month</button>
       </div>
       <div class="cl-actions">
-        <button class="ep-button ep-button-secondary" type="button" data-at-csv ${past.length ? "" : "disabled"}>${icon("download")}Download CSV</button>
-        <button class="ep-button ep-button-secondary" type="button" data-th-print-attendance ${past.length ? "" : "disabled"}>${icon("file")}Print or save PDF</button>
+        ${downloadButton("attendance", { disabled: !past.length })}
       </div>
     </section>
     <div class="th-print-head"><h2>${escapeHtml(state.learner.name)} · Attendance · ${escapeHtml(monthName)}</h2><p>${state.learner.grade ? `${escapeHtml(state.learner.grade)} · ` : ""}Printed ${escapeHtml(formatDay(todayKey()))}</p></div>
@@ -202,20 +202,25 @@ function excuseModal(item) {
   </form>`));
 }
 
-function downloadCsv() {
+registerDownload("attendance", () => {
   const month = state.month || todayKey().slice(0, 7);
-  const cell = (value) => `"${String(value ?? "").replace(/"/g, '""')}"`;
-  const rows = [["Date", "Time", "Session", "Type", "Subject", "With", "Attendance", "Minutes", "Reason"]];
-  for (const item of state.data.sessions.filter((entry) => entry.status !== "upcoming")) {
-    rows.push([item.day, item.at ? formatTime(item.at) : "", item.title, kindInfo[item.kind][0], item.subjectName, item.with, statusInfo[item.status]?.[0] || item.status, item.minutes || "", item.reason]);
-  }
-  const blob = new Blob([`\ufeff${rows.map((row) => row.map(cell).join(",")).join("\r\n")}`], { type: "text/csv;charset=utf-8" });
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(blob);
-  link.download = `attendance-${state.learner.name.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}-${month}.csv`;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-}
+  const [year, number] = month.split("-").map(Number);
+  const monthName = new Date(year, number - 1, 1).toLocaleDateString("en-GB", { month: "long", year: "numeric" });
+  const { sessions, summary } = state.data;
+  return {
+    title: `Attendance · ${state.learner.name}`,
+    subtitle: monthName,
+    fileName: `Attendance - ${state.learner.name} - ${month}`,
+    meta: [["Learner", state.learner.name], ["Class", state.learner.grade || ""]],
+    blocks: [
+      block.stats([["Attendance rate", summary.rate === null ? "–" : `${summary.rate}%`], ["Present", summary.present], ["Absent", summary.absent], ["Excused", summary.excused]]),
+      ...block.section("By subject", block.table(["Subject", "Present", "Sessions"], summary.bySubject.map((row) => [row.subject, row.present, row.total]))),
+      ...block.section("Register", block.table(["Date", "Time", "Session", "Type", "Subject", "With", "Attendance", "Minutes", "Reason"], sessions.filter((item) => item.status !== "upcoming").map((item) => [
+        item.day, formatTime(item.at), item.title, kindInfo[item.kind][0], item.subjectName || "", item.with || "", statusInfo[item.status]?.[0] || item.status, item.minutes || "", item.reason || ""]), { primary: true })),
+    ],
+    footer: "Excused absences don't lower the attendance rate. This register comes from the family's and teachers' own records; it is not an official school register.",
+  };
+});
 
 const findSession = (id, kind) => state.data?.sessions.find((item) => item.id === id && item.kind === kind);
 
@@ -240,8 +245,6 @@ document.addEventListener("click", async (event) => {
     state.month = step === 0 ? todayKey().slice(0, 7) : dayKey(new Date(year, number - 1 + step, 1)).slice(0, 7);
     return refresh();
   }
-  if ("atCsv" in data) return downloadCsv();
-  if ("thPrintAttendance" in data) return window.print();
   if (data.atExcuse) {
     const item = findSession(data.atExcuse, data.kind);
     if (item) excuseModal(item);

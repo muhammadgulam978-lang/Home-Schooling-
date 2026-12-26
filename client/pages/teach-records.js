@@ -5,9 +5,10 @@ import { icon, escapeHtml } from "../utils.js";
 import { epBadge, epEmptyState, epStat } from "../components/ui-kit.js";
 import {
   api, toast, currentRoute, teachShell, hero, errorCard, loading, modalFrame, setModal, closeModal, setStatus,
-  loadLearners, chosenLearner, learnerPicker, taughtLearners, noTaughtChildren, goalBadge, levelBadge, levelInfo, ratingInfo,
+  loadLearners, chosenLearner, learnerPicker, taughtLearners, noTaughtChildren, goalBadge, goalStatusInfo, levelBadge, levelInfo, ratingInfo,
   dayKey, todayKey, addDays, formatDay, formatWhen, minutesText, localInputValue, subjectField, formObject, busy,
 } from "../components/teach-common.js";
+import { registerDownload, downloadButton, block } from "../components/document-download.js";
 
 export const recordRoutes = new Set(["teach-work", "teach-portfolio", "teach-checks", "teach-reports"]);
 
@@ -161,6 +162,61 @@ function checkModal(item) {
 
 /* ================= Portfolio ================= */
 
+const shownEntries = () => (state.subject ? state.data.entries.filter((entry) => entry.subjectName === state.subject) : state.data.entries);
+
+// Photos go into the file as small copies, up to a total the server accepts.
+const photoBudget = 1200000;
+const photosPerFile = 40;
+
+async function smallPhoto(file) {
+  const image = new Image();
+  image.src = `/api/materials/${file.materialId}/file`;
+  await image.decode();
+  const scale = Math.min(1, 640 / Math.max(image.naturalWidth, image.naturalHeight));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+  const context = canvas.getContext("2d");
+  context.fillStyle = "#fff";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return { data: canvas.toDataURL("image/jpeg", 0.72), width: canvas.width, height: canvas.height };
+}
+
+registerDownload("teach-portfolio", async () => {
+  const entries = shownEntries();
+  const { learner } = state;
+  const photos = [];
+  let used = 0;
+  let missing = 0;
+  for (const entry of entries) {
+    for (const file of entry.files.filter((item) => item.materialId && item.isImage)) {
+      const photo = photos.length < photosPerFile && used < photoBudget ? await smallPhoto(file).catch(() => null) : null;
+      if (!photo || used + photo.data.length > photoBudget) {
+        missing += 1;
+        continue;
+      }
+      used += photo.data.length;
+      photos.push({ ...photo, caption: `${entry.title} · ${formatDay(entry.date)}` });
+    }
+  }
+  return {
+    title: `Portfolio · ${learner.name}`,
+    subtitle: state.subject || "All subjects",
+    fileName: `Portfolio - ${learner.name}`,
+    meta: [["Learner", learner.name], ["Class", learner.grade || ""], ["Prepared", formatDay(todayKey())]],
+    blocks: [
+      block.table(["Date", "Subject", "Work", "Result", "Notes", "Files"], entries.map((entry) => [
+        formatDay(entry.date), entry.subjectName || "", entry.title,
+        entry.kind === "work" ? (entry.score !== null ? `${entry.score}/${entry.maxScore}` : "Checked") : ratingInfo[entry.rating]?.[0] || "",
+        [entry.note, entry.goal ? `Goal: ${entry.goal.title}` : "", entry.kind === "work" && entry.reviewer ? `Checked by ${entry.reviewer}` : "", entry.parentComment].filter(Boolean).join("\n"),
+        entry.files.map((file) => file.name || file.title).join("\n")]), { primary: true }),
+      ...block.section("Photos", photos.length ? { type: "images", items: photos } : null,
+        missing ? block.text(`${missing} more photo${missing === 1 ? " is" : "s are"} in the portfolio in EduPilot.`) : null),
+    ],
+  };
+});
+
 function fileLink(file) {
   if (file.materialId) {
     const url = `/api/materials/${file.materialId}/file`;
@@ -189,11 +245,11 @@ function portfolioView() {
   const { entries } = state.data;
   const subjects = [...new Set(entries.map((entry) => entry.subjectName).filter(Boolean))];
   if (state.subject && !subjects.includes(state.subject)) state.subject = "";
-  const shown = state.subject ? entries.filter((entry) => entry.subjectName === state.subject) : entries;
-  return `${hero("award", "Portfolio", `${state.learner.name}'s best work: photos, files and notes, plus every piece of checked work. Print it or save it as a PDF.`,
+  const shown = shownEntries();
+  return `${hero("award", "Portfolio", `${state.learner.name}'s best work: photos, files and notes, plus every piece of checked work. View it as a PDF or download it.`,
     `<button class="ep-button ep-button-primary" type="button" data-th-entry-new>${icon("plus")}Add work</button>`)}
     ${bar(`<div class="cl-actions">${subjects.length > 1 ? `<label class="lh-learner"><span>${icon("book-open")}Subject</span><select data-th-portfolio-subject><option value="">All subjects</option>${subjects.map((subject) => `<option ${subject === state.subject ? "selected" : ""}>${escapeHtml(subject)}</option>`).join("")}</select></label>` : ""}
-      ${entries.length ? `<button class="ep-button ep-button-secondary" type="button" data-th-print>${icon("download")}Print or save PDF</button>` : ""}</div>`)}
+      ${entries.length ? `${downloadButton("teach-portfolio")}` : ""}</div>`)}
     <div class="th-print-head"><h2>${escapeHtml(state.learner.name)} · Portfolio</h2><p>${state.learner.grade ? `${escapeHtml(state.learner.grade)} · ` : ""}Printed ${escapeHtml(formatDay(todayKey()))}</p></div>
     ${shown.length ? `<div class="th-portfolio">${shown.map(portfolioEntry).join("")}</div>`
       : epEmptyState({ title: "Nothing in the portfolio yet", text: "Add photos of projects, worksheets or drawings. Work you check in \"Assign & check work\" appears here too.", action: `<button class="ep-button ep-button-primary" type="button" data-th-entry-new>${icon("plus")}Add work</button>` })}`;
@@ -290,6 +346,29 @@ function offlineModal() {
 
 const periodLabels = { week: "This week", term: "Term", year: "Last 12 months" };
 
+export function reportDocument(report) {
+  const { learner, hours, goals, work, portfolio } = report;
+  return {
+    title: `${report.label} report · ${learner.name}`,
+    subtitle: `${formatDay(report.start)} – ${formatDay(report.end)}`,
+    fileName: `Report - ${learner.name} - ${report.label} ${String(report.end).slice(0, 10)}`,
+    meta: [["Learner", learner.name], ["Class", [learner.grade, learner.board].filter(Boolean).join(" · ")], ["Plan", report.plan?.title || ""]],
+    blocks: [
+      block.stats([["Time learning", minutesText(hours.totalMinutes)], ["Learning days", report.schoolDays], ["Goals achieved", goals.total ? `${goals.achieved}/${goals.total}` : "–"],
+        [`Checked work (${work.checked} of ${work.assigned})`, work.averagePercent !== null ? `${work.averagePercent}%` : "–"]]),
+      ...block.section("Time by subject", block.table(["Subject", "Time", "Minutes"], hours.bySubject.map((row) => [row.subject, minutesText(row.minutes), row.minutes]))),
+      report.skipped ? block.text(`${report.skipped} lesson${report.skipped === 1 ? "" : "s"} skipped.`) : null,
+      ...block.section("Goals", block.table(["Subject", "Goal", "Target date", "Status"], goals.list.map((goal) => [goal.subjectName, goal.title, goal.targetDate ? formatDay(goal.targetDate) : "", (goalStatusInfo[goal.status] || goalStatusInfo.not_started)[0]]))),
+      ...block.section("Starting level and now", block.table(["Subject", "First check", "First level", "Latest check", "Level now"], report.checks.map((check) => [
+        check.subjectName, formatDay(check.first.day), levelInfo[check.first.level]?.[0] || "", formatDay(check.latest.day), levelInfo[check.latest.level]?.[0] || ""]))),
+      ...block.section(`Portfolio highlights · ${portfolio.count}`, block.table(["Date", "Subject", "Work", "Rating"], portfolio.highlights.map((item) => [formatDay(item.day), item.subjectName || "", item.title, ratingInfo[item.rating]?.[0] || ""]))),
+    ],
+    footer: `Made by EduPilot from the family's own records on ${formatWhen(report.generatedAt)}. It is a record of home learning, not an official certificate.`,
+  };
+}
+
+registerDownload("teach-report", () => reportDocument(state.data.report));
+
 export function renderReportBody(report) {
   const range = `${formatDay(report.start)} – ${formatDay(report.end)}`;
   const goalPercent = report.goals.total ? Math.round((report.goals.achieved / report.goals.total) * 100) : null;
@@ -320,11 +399,11 @@ export function renderReportBody(report) {
 function reportsView() {
   const { report, reason, teachers } = state.data;
   const day = state.reportDay || todayKey();
-  return `${hero("chart", "Reports", `Hours, goals, starting levels and best work for ${state.learner.name}. Print it, save it as a PDF, or share it with a connected teacher.`)}
+  return `${hero("chart", "Reports", `Hours, goals, starting levels and best work for ${state.learner.name}. Download it, or share it with a connected teacher.`)}
     ${bar(`<div class="cl-actions th-no-print">
       <div class="lh-tabs" role="group" aria-label="Report period">${Object.entries(periodLabels).map(([value, label]) => `<button type="button" class="lh-tab ${value === state.period ? "is-active" : ""}" aria-pressed="${value === state.period}" data-th-period="${value}">${label}</button>`).join("")}</div>
       ${state.period === "week" ? `<label class="lh-learner"><span>${icon("calendar")}Week of</span><input type="date" value="${day}" max="${dayKey(addDays(new Date(), 6))}" data-th-report-day></label>` : ""}
-      ${report ? `<button class="ep-button ep-button-secondary" type="button" data-th-print>${icon("download")}Print or save PDF</button>
+      ${report ? `${downloadButton("teach-report")}
         <button class="ep-button ep-button-secondary" type="button" data-th-report-share ${teachers.length ? "" : "disabled title=\"Connect a teacher first\""}>${icon("users")}Share with a teacher</button>` : ""}</div>`)}
     ${report ? `<section class="ep-card th-report-card">${renderReportBody(report)}</section>`
       : epEmptyState({ title: "No term report yet", text: reason || "Make a learning plan with term dates first.", action: `<a class="ep-button ep-button-primary" href="#teach-plan">${icon("target")}Open Learning plan</a>` })}`;
@@ -347,7 +426,6 @@ document.addEventListener("click", async (event) => {
   const target = event.target.closest("button, a");
   if (!target || !recordRoutes.has(currentRoute())) return;
   const data = target.dataset;
-  if ("thPrint" in data) return window.print();
   if ("thAssignNew" in data) return assignModal();
   if (data.thCheck) {
     const item = state.data.work.find((work) => work.id === data.thCheck);

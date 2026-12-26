@@ -34,6 +34,7 @@ const { teacherCvOptions, teacherCvSystemPrompt, normalizeImportedTeacherCv } = 
 const { registerLearningRoutes, setupLearning } = require("./curriculum-learning-routes");
 const { registerMaterialRoutes, setupMaterials } = require("./materials-routes");
 const { registerHomeTeachingRoutes, setupHomeTeaching, homePermissionAllows } = require("./home-teaching-routes");
+const { registerDocumentExportRoutes } = require("./document-export");
 const { normalizeAdminApplicationInput } = require("./admin-application-validation");
 const { normalizeSuperAdminBootstrapInput } = require("./super-admin-bootstrap-validation");
 const { calculateAge, normalizeDateOfBirth, normalizeStudentProfile } = require("./student-profile-validation");
@@ -282,6 +283,8 @@ app.use(helmet({
       connectSrc: ["'self'", "ws:", "wss:"],
       fontSrc: ["'self'", "https://fonts.gstatic.com"],
       formAction: ["'self'"],
+      // The download window shows the finished PDF in a frame.
+      frameSrc: ["'self'", "blob:"],
       frameAncestors: ["'none'"],
       imgSrc: ["'self'", "data:", "blob:"],
       objectSrc: ["'none'"],
@@ -12646,6 +12649,7 @@ registerLearningRoutes(app, {
 });
 registerMaterialRoutes(app, { pool, authenticate, requireRole, audit, broadcast, rateLimit, uploadDirectory });
 registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
+registerDocumentExportRoutes(app, { authenticate, rateLimit });
 
 // Teach → Permissions: a parent can turn off the AI tutor for their child.
 async function requireHomeAiAllowed(req, res, next) {
