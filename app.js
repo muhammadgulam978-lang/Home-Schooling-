@@ -2767,6 +2767,7 @@ function renderShell(content, title, subtitle = "Your learning space") {
     "Student learning": [
       ["Overview", "grid", "dashboard"], ["Course catalog", "book", "courses"],
       ["My courses", "book", "learner-catalog"], ["My subjects", "book-open", "my-subjects"],
+      ["My lessons", "presentation", "lesson-plans"],
       ["My week", "calendar", "learning-week"], ["My syllabus", "layers", "learning-map"], ["My materials", "folder-open", "materials"],
       ["Starting checks", "clipboard-check", "teach-my-checks"],
       ["AI tutor", "sparkles", "tutor"],
@@ -4734,6 +4735,9 @@ function renderFamilyAccountOnboardingPage() {
 const notificationTargets = [
   [/support/i, { any: "support" }],
   [/^exam registration deadline/i, { parent: "home-exams" }],
+  [/^course waiting for review|^course published|^course needs changes/i, { any: "academic-studio" }],
+  [/^new lesson planned|^lesson today/i, { student: "lesson-plans" }],
+  [/^enrolled in a course/i, { student: "learner-catalog" }],
   [/^new exam scheduled/i, { student: "exams-reports", parent: "exams-reports", educator: "exams-reports", staff: "exams-reports" }],
   [/schoolwork|^new assignment published/i, { student: "assignments-hub", parent: "assignments-hub", educator: "assignments-hub", staff: "assignments-hub" }],
   [/live class|class follow-up/i, { student: "live-classes", parent: "live-classes", educator: "tutor-scheduling" }],
@@ -4972,7 +4976,13 @@ async function renderContentIntakePage(route) {
         : "";
       return `<article class="panel"><div class="section-heading"><h3>${escapeHtml(item.chapter_edition)}</h3><span class="status-chip ${demoStatusClass(item.status)}">${escapeHtml(item.status.replaceAll("_", " "))}</span></div><p>${escapeHtml(details)}</p><p class="report-copy">Submitted by ${escapeHtml(item.creator_name)} · ${new Date(item.created_at).toLocaleString()}${item.reviewer_name ? ` · Reviewed by ${escapeHtml(item.reviewer_name)}` : ""}${item.reviewer_note ? ` · Note: ${escapeHtml(item.reviewer_note)}` : ""}</p><a class="secondary-button" href="/api/content-intake/${encodeURIComponent(item.id)}/file">View previously stored file</a>${controls}</article>`;
     }).join("");
-    const intakeForm = "";
+    // Teachers' course drafts are reviewed in Course authoring (Phase 5).
+    const courseQueue = route === "content-approval"
+      ? await edupilotApi.request("/api/learning/course-reviews").then((result) => result.courses.length).catch(() => 0)
+      : 0;
+    const intakeForm = route === "content-approval"
+      ? `<div class="ep-notice ep-notice-line ep-tone-${courseQueue ? "orange" : "blue"}">${icon("book-open")}<span>${courseQueue ? `${courseQueue} course draft${courseQueue === 1 ? " is" : "s are"} waiting for your review.` : "Teachers' course drafts are reviewed in Course authoring."}</span><a class="ep-button ep-button-secondary cl-small" href="#academic-studio">Open Course authoring</a></div>`
+      : "";
     const content = `<div class="sample-banner">${icon("shield")}<span>New file submissions are disabled. Existing records and their review/download history remain available.</span></div>
       ${intakeForm}<section class="panel"><h2>${route === "content-ingestion" ? "Submitted content" : "Review content"}</h2><div class="spec-record-list">${rows || '<p class="empty-state">No content has been submitted in this tenant.</p>'}</div></section>`;
     if (window.location.hash.slice(1) !== route) return;
@@ -5228,14 +5238,19 @@ async function renderSchoolworkPage(route) {
     ]);
     const manager = ["teacher", "tutor", "admin", "system"].includes(role);
     const courses = coursesData.courses.filter((course) => course.enrolled_learners > 0);
-    const courseOptions = courses.map((course) => `<option value="${escapeHtml(course.id)}">${escapeHtml(course.title)} · ${escapeHtml(course.subject)} · ${course.enrolled_learners} learner${course.enrolled_learners === 1 ? "" : "s"}</option>`).join("");
+    // Connected learners too, for each subject their family gave this teacher (Phase 5).
+    const connected = (coursesData.connectedLearners || []).flatMap((learner) => learner.subjects.map((subject) => ({ learner, subject })));
+    const courseOptions = [
+      courses.length ? `<optgroup label="Courses">${courses.map((course) => `<option value="course:${escapeHtml(course.id)}">${escapeHtml(course.title)} · ${escapeHtml(course.subject)} · ${course.enrolled_learners} learner${course.enrolled_learners === 1 ? "" : "s"}</option>`).join("")}</optgroup>` : "",
+      connected.length ? `<optgroup label="Connected learners">${connected.map(({ learner, subject }) => `<option value="learner:${learner.id}:${escapeHtml(encodeURIComponent(subject))}">${escapeHtml(learner.name)} · ${escapeHtml(subject)}</option>`).join("")}</optgroup>` : "",
+    ].join("");
     let createForm = "";
     if (manager) {
-      createForm = courses.length ? `<section class="ep-panel">${panelHeader(kind === "assignment" ? "Publish an assignment" : "Schedule an exam")}<div class="ep-card ep-panel-body">
-        <p>Published work is assigned to all approved learners actively enrolled in the selected course. Their linked parents can view progress and reviewed marks.</p>
+      createForm = courses.length || connected.length ? `<section class="ep-panel">${panelHeader(kind === "assignment" ? "Publish an assignment" : "Schedule an exam")}<div class="ep-card ep-panel-body">
+        <p>Choose a course to set it for every learner enrolled in it, or a connected learner for a subject their family gave you. Learners and their linked parents see the work, feedback and reviewed marks.</p>
         <form class="ep-form" data-form="schoolwork-create" data-kind="${kind}">
           <div class="ep-fields">
-            <label class="ep-field"><span>Course</span><select name="courseId" required>${courseOptions}</select></label>
+            <label class="ep-field"><span>For</span><select name="target" required>${courseOptions}</select></label>
             <label class="ep-field"><span>Title</span><input name="title" maxlength="180" required></label>
             <label class="ep-field"><span>Description / instructions</span><textarea name="description" rows="3" maxlength="4000"></textarea></label>
             ${kind === "exam" ? '<label class="ep-field"><span>Exam opens</span><input name="startsAt" type="datetime-local" required></label>' : ""}
@@ -5244,7 +5259,7 @@ async function renderSchoolworkPage(route) {
             <label class="ep-field"><span>Rubric criteria · one per line as criterion | points</span><textarea name="rubricCriteria" rows="3" placeholder="Accuracy | 60&#10;Explanation | 40"></textarea><small class="ep-caption">Point values must total the maximum score. Leave blank for one overall-quality criterion.</small></label>
           </div>
           <div class="ep-form-footer"><p class="mock-feedback" role="status" aria-live="polite"></p><button class="ep-button ep-button-primary" type="submit">${kind === "exam" ? "Publish exam" : "Publish assignment"}</button></div>
-        </form></div></section>` : `<section class="ep-card ep-message"><h2>No available course roster</h2><p>Only published courses assigned to your educator account with approved, enrolled learners can receive schoolwork.</p></section>`;
+        </form></div></section>` : epEmptyState({ title: "No learners to set work for yet", text: "Work can go to learners in a published course you teach, or to a connected learner for a subject their family gave you.", action: `<a class="ep-button ep-button-secondary" href="#tutor-roster">Open My learners</a>` });
     }
     const records = itemData.items.map((item) => renderSchoolworkItem(item, role)).join("");
     const report = route === "exams-reports" ? renderSchoolworkReport(reportsData.rows, role) : "";
@@ -5283,11 +5298,14 @@ async function handleSchoolworkForm(form) {
         }
         return { criterion, maxPoints };
       });
+      const [targetType, targetId, targetSubject] = value("target").split(":");
       await edupilotApi.request("/api/schoolwork", {
         method: "POST",
         body: JSON.stringify({
           kind: form.dataset.kind,
-          courseId: value("courseId"),
+          ...(targetType === "learner"
+            ? { learnerIds: [Number(targetId)], subject: decodeURIComponent(targetSubject || "") }
+            : { courseId: targetId }),
           title: value("title"),
           description: value("description"),
           startsAt: startsAt?.toISOString(),
@@ -5296,7 +5314,7 @@ async function handleSchoolworkForm(form) {
           ...(rubricCriteria.length ? { rubricCriteria } : {}),
         }),
       });
-      showDemoToast(form.dataset.kind === "exam" ? "Exam published to enrolled learners." : "Assignment published to enrolled learners.");
+      showDemoToast(form.dataset.kind === "exam" ? "Exam scheduled. The learners and their parents are notified." : "Assignment published. The learners and their parents are notified.");
     } else if (form.dataset.form === "schoolwork-submit") {
       if (!value("responseText")) throw new Error("Enter a response before submitting your work.");
       const files = checkAttachmentChoice(form, schoolworkAttachmentLimitMb);

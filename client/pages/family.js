@@ -1,6 +1,7 @@
 import { icon, escapeHtml, classText } from "../utils.js";
 import { currentApiUser, currentApiUserId } from "../session.js";
 import { learningServiceError, renderLearningStudyPlan } from "./student.js";
+import { studyPlanLessons } from "./lesson-plans.js";
 import { formatPublicPlanPrice, formatInvoiceStatus, invoiceStatusClass, publicPageData, editablePublicPageRoutes } from "./public.js";
 import { publicPageLinks } from "../components/site-shell.js";
 import { registerDownload, downloadButton, block, chart } from "../components/document-download.js";
@@ -1310,9 +1311,14 @@ export async function renderFamilyStudyPlanService() {
   show(epLoading("Loading the curriculum and study plan…"));
   try {
     let learnerId;
-    let data = await window.edupilotApi.request("/api/learning/study-plans");
-    // A student's own activities (including AI suggestions they saved) live in a separate list.
-    const ownPlan = isStudent ? await window.edupilotApi.request("/api/learning/study-plan") : null;
+    // A student's own activities (including AI suggestions they saved) live in a separate list,
+    // and so do the lessons their parents and teachers schedule for them.
+    const [loaded, ownPlan, lessons] = await Promise.all([
+      window.edupilotApi.request("/api/learning/study-plans"),
+      isStudent ? window.edupilotApi.request("/api/learning/study-plan") : null,
+      isStudent ? studyPlanLessons() : "",
+    ]);
+    let data = loaded;
     const learners = Array.isArray(data.learners) ? data.learners : [];
     if (isStudent) {
       learnerId = String(data.learnerId);
@@ -1348,7 +1354,7 @@ export async function renderFamilyStudyPlanService() {
         ${isParent ? `<div class="ep-actions"><button class="ep-button ep-button-secondary" type="button" data-action="delete-all-study-plans" data-learner-id="${escapeHtml(learnerId)}">${icon("trash")} Delete all archived items</button></div>` : ""}
         ${epProgress(completedPlans, plans.length, "Items completed")}<div class="ep-stack">${plans.map((plan) => studyPlanRow(plan, learnerId)).join("")}</div></div></section>`
       : `<section class="ep-panel">${panelHeader("Archived study plan", "", "archived")}<div class="ep-card ep-panel-body"><p class="ep-empty-line">There are no archived items.</p></div></section>`;
-    show(epPage(`${archiveNotice}
+    show(epPage(`${lessons}${archiveNotice}
       ${learnerSelector}${planSummary}${selectionPanel}${planPanel}${ownPlan ? renderLearningStudyPlan(ownPlan) : ""}`));
   } catch (error) {
     show(learningServiceError(error.message));

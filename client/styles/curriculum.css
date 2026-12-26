@@ -274,3 +274,9 @@
 .cp-link-form select { min-width: 0; flex: 1 1 180px; max-width: 280px; min-height: 38px; padding: 6px 10px; border: 1px solid #cfdcee; border-radius: 10px; background: #fff; font: inherit; }
 .cp-link-form .mock-feedback { flex-basis: 100%; margin: 0; font-size: 13px; color: #b42318; }
 .cp-link-form .mock-feedback:empty { display: none; }
+
+/* ---------- My subjects: a published course for the subject (audit Phase 5) ---------- */
+.ms-course { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid #dfe6fb; border-radius: 12px; background: #f6f8ff; }
+.ms-course > .icon { width: 20px; height: 20px; color: #4f46e5; }
+.ms-course-copy { display: grid; flex: 1 1 160px; min-width: 0; }
+.ms-course-copy small { color: #5b6b82; }

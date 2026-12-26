@@ -2,7 +2,8 @@
 // teacher), Learn/Practice content and its review, lesson plans, the
 // learner's week, missed lessons, the syllabus map, reports and analytics.
 const crypto = require("crypto");
-const { gradeLabel, curriculumGrades } = require("./curriculum-library");
+const { gradeLabel, curriculumGrades, subjectKey } = require("./curriculum-library");
+const { courseMatch } = require("./academy-courses");
 const {
   isUuid, normalizeLearnContent, normalizePracticeContent, normalizeTeacherNote, markPractice, practiceForLearner,
   objectiveStatuses, objectiveStatusFromScore, chapterStatus, chapterContext, learnSystemPrompt, practiceSystemPrompt,
@@ -922,7 +923,7 @@ function registerLearningRoutes(app, deps) {
          LEFT JOIN users u ON u.id=p.author_id
          WHERE (p.status IN ('scheduled','taught','missed') OR p.author_id=$2)
            AND ($3::timestamptz IS NULL OR p.scheduled_at>=$3) AND ($4::timestamptz IS NULL OR p.scheduled_at<$4)
-         ORDER BY p.scheduled_at NULLS LAST,p.created_at DESC LIMIT 300`,
+         ORDER BY p.scheduled_at DESC NULLS LAST,p.created_at DESC LIMIT 300`,
         [learner.id, req.user.id, from, to],
       )).rows;
     } else if (view === "academy") {
@@ -1331,6 +1332,17 @@ function registerLearningRoutes(app, deps) {
     const ids = chapters.map((row) => row.id);
     const [statuses, { objectives }] = await Promise.all([chapterStatuses(learnerId, ids), chapterDetails(ids)]);
     const objectiveMap = await objectiveResults(learnerId, objectives.map((item) => item.id));
+    // A published Academy course for the subject (Phase 5), with this learner's enrolment.
+    const courses = (await pool.query(
+      `SELECT c.id,c.title,c.subject,c.grade,c.board_slug,c.grade_code,c.library_subject_id,e.status enrollment_status
+       FROM learning_courses c LEFT JOIN learning_enrollments e ON e.course_id=c.id AND e.learner_id=$2 AND e.tenant_id=c.tenant_id
+       WHERE c.tenant_id=$1 AND c.status='published' ORDER BY c.updated_at DESC`,
+      [info?.tenant_id || 0, learnerId],
+    ).catch(() => ({ rows: [] }))).rows.filter((course) => courseMatch(course, academic).forClass);
+    const courseFor = (subject) => {
+      const course = courses.find((item) => item.library_subject_id === subject.id || subjectKey(item.subject) === subjectKey(subject.name));
+      return course ? { id: course.id, title: course.title, enrolled: course.enrollment_status === "active" } : null;
+    };
     return {
       learner: { id: learnerId, name: info?.name || "" },
       academic: academicView,
@@ -1342,7 +1354,7 @@ function registerLearningRoutes(app, deps) {
           objectives: objectives.filter((item) => item.chapter_id === row.id).map((item) => ({ id: item.id, code: item.code, text: item.text, status: objectiveMap.get(item.id)?.status || null })),
         }));
         return {
-          id: subject.id, name: subject.name, book: book ? { id: book.id, title: book.title, medium: book.medium } : null, chapters: own,
+          id: subject.id, name: subject.name, book: book ? { id: book.id, title: book.title, medium: book.medium } : null, chapters: own, course: courseFor(subject),
           counts: Object.fromEntries(["not_started", "in_progress", "taught", "practised", "mastered"].map((status) => [status, own.filter((row) => row.status === status).length])),
         };
       }),

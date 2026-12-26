@@ -181,6 +181,17 @@ function statusBar(counts, total) {
   <ul class="lm-key">${[...chapterStatusOrder].reverse().filter((status) => counts[status]).map((status) => `<li><span class="lm-swatch ep-tone-${chapterStatusInfo[status][1]}"></span>${chapterStatusInfo[status][0]} <b>${counts[status]}</b></li>`).join("")}</ul>`;
 }
 
+// "A course is available" for this subject: the child opens it, a parent enrols the child.
+function courseStrip(subject) {
+  if (!subject.course) return "";
+  const { course } = subject;
+  const action = course.enrolled
+    ? (role() === "student" ? `<button class="ep-button ep-button-secondary cl-small" type="button" data-lm-course="${escapeHtml(course.id)}">Continue ${icon("arrow")}</button>` : epBadge("Enrolled", "green", "circle-check"))
+    : role() === "student" ? `<button class="ep-button ep-button-secondary cl-small" type="button" data-lm-course="${escapeHtml(course.id)}">Open course ${icon("arrow")}</button>`
+      : role() === "parent" ? `<button class="ep-button ep-button-secondary cl-small" type="button" data-lm-enrol="${escapeHtml(course.id)}">${icon("plus")}Enrol</button>` : "";
+  return `<div class="lm-course">${icon("graduation-cap")}<span class="lm-course-text"><strong>${course.enrolled ? "Enrolled course" : "A course is available"}</strong><small>${escapeHtml(course.title)}</small></span>${action}</div>`;
+}
+
 function mapSubject(subject, canPlan) {
   const total = subject.chapters.length;
   const next = subject.chapters.find((chapter) => ["not_started", "in_progress"].includes(chapter.status));
@@ -191,6 +202,7 @@ function mapSubject(subject, canPlan) {
       ${total ? `<span class="lm-score"><strong>${subject.counts.mastered}</strong>/${total} mastered</span>` : ""}
       ${canPlan && next ? `<button class="ep-button ep-button-secondary cl-small" type="button" data-lm-plan="${next.id}" data-subject="${subject.id}">${icon("plus")}Plan next chapter</button>` : ""}
     </header>
+    ${courseStrip(subject)}
     ${statusBar(subject.counts, total)}
     ${total ? `<ol class="lm-chapters">${subject.chapters.map((chapter) => {
       const goals = chapter.objectives.length;
@@ -624,6 +636,17 @@ document.addEventListener("click", (event) => {
   }
   if ("lwPlan" in data) return openPlanEditor({ learnerIds: state.learnerId ? [state.learnerId] : [] });
   if (data.lmOpen) return openChapter(data.lmOpen, data.subject);
+  if (data.lmCourse) {
+    sessionStorage.setItem("edupilotLearningCourseId", data.lmCourse);
+    window.location.hash = "course-detail";
+    return;
+  }
+  if (data.lmEnrol) {
+    target.disabled = true;
+    return void api(`/api/learning/courses/${encodeURIComponent(data.lmEnrol)}/enroll-learner`, { method: "POST", body: JSON.stringify({ learnerId: state.learnerId }) })
+      .then((result) => { toast(result.message); return showMap({ quiet: true }); })
+      .catch((error) => { target.disabled = false; toast(error.message); });
+  }
   if (data.lmPlan) {
     return openPlanEditor({ chapterId: data.lmPlan, subjectId: data.subject, learnerIds: state.learnerId ? [state.learnerId] : [] });
   }

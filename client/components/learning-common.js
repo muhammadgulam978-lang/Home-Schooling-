@@ -144,6 +144,7 @@ export function openSubject(subjectId) {
 
 export function openPlan(planId) {
   sessionStorage.setItem("edupilotPlanId", planId);
+  sessionStorage.setItem("edupilotPlanFrom", currentRoute());
   window.location.hash = "lesson-plan";
 }
 

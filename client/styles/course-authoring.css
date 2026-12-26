@@ -1,0 +1,45 @@
+/* Course authoring (#academic-studio), portal audit Phase 5. Markup: client/pages/course-authoring.js. */
+.ca-start-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; align-items: start; }
+.ca-start > p { margin: 0 0 4px; color: #4d6a92; }
+.ca-wide { grid-column: 1 / -1; }
+.ca-hint { display: flex; align-items: flex-start; gap: 8px; margin: 6px 0 0; padding: 10px 12px; border-radius: 12px; background: #f4f8ff; color: #36506f; font-size: 14px; }
+.ca-hint .icon { flex: none; width: 18px; height: 18px; margin-top: 1px; color: #2563eb; }
+.ca-meta { margin: 0; color: #5b6b82; font-size: 14px; }
+.ca-course-list, .ca-review-list { display: grid; gap: 10px; }
+.ca-course { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 12px 14px; border: 1px solid #e1eaf6; border-radius: 14px; background: #fbfdff; }
+.ca-course.is-selected { border-color: #93b4f5; box-shadow: 0 0 0 3px rgb(37 99 235 / 10%); background: #fff; }
+.ca-course > div { display: grid; flex: 1 1 240px; min-width: 0; }
+.ca-course strong { color: #17325a; }
+.ca-course small { color: #5b6b82; }
+.ca-course-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.ca-manage .ep-panel-body { display: grid; gap: 14px; }
+.ca-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+.ca-columns h3 { margin: 0 0 8px; font-size: 16px; }
+.ca-actions { justify-content: flex-end; }
+.ca-add > summary { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+.ca-add > summary .icon { width: 18px; height: 18px; }
+.ca-add > .ep-form { margin-top: 12px; }
+.ca-source { display: flex; flex-wrap: wrap; gap: 8px; }
+.ca-source-option { display: inline-flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid #d6e2f3; border-radius: 999px; background: #fff; cursor: pointer; font-weight: 600; color: #17325a; }
+.ca-source-option:has(input:checked) { border-color: #2563eb; background: #eef4ff; }
+.ca-source-option:has(input:disabled) { opacity: .55; cursor: not-allowed; }
+.ca-write { display: grid; gap: 12px; }
+.ca-write > button { justify-self: start; }
+.ca-question { display: grid; gap: 10px; margin: 0; padding: 14px; border: 1px solid #e1eaf6; border-radius: 14px; background: #fbfdff; }
+.ca-question legend { padding: 0 6px; font-weight: 700; color: #17325a; }
+.ca-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+.ca-bank-list { display: grid; gap: 8px; max-height: 360px; overflow: auto; padding-right: 4px; }
+.ca-bank-item { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid #e1eaf6; border-radius: 12px; background: #fff; cursor: pointer; }
+.ca-bank-item:has(input:checked) { border-color: #2563eb; background: #f4f8ff; }
+.ca-bank-item span { display: grid; gap: 2px; }
+.ca-bank-item small { color: #5b6b82; }
+.ca-review { display: grid; gap: 10px; padding: 14px; border: 1px solid #f6e2c4; border-radius: 14px; background: #fffaf3; }
+.ca-review header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.ca-review header > div { display: grid; }
+.ca-review header small { color: #5b6b82; }
+.ca-staff { padding-top: 12px; border-top: 1px solid #e8eef7; }
+@media (max-width: 640px) {
+  .ca-start-grid { grid-template-columns: 1fr; }
+  .ca-actions { justify-content: stretch; }
+  .ca-actions .ep-button { width: 100%; justify-content: center; }
+}

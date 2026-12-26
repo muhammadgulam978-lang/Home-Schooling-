@@ -94,18 +94,18 @@ Built in `curriculum-library.js` (`subjectKey`, `matchLibrarySubjects`, `linkAca
 - [x] Syllabus map and My syllabus: show linked subjects with chapters. A subject that isn't linked shows "Link this subject in Child access" instead of an empty page
 - [x] Learning plan "Suggest weekly pace" now works for these children (it needs library subjects). Note: the library has textbooks but no chapters yet (0 chapters for every board), so suggestions and the syllabus map stay empty until chapters are added
 
-## Phase 5: Academy courses working end to end (issues 12-28)
-Today the server can create courses, lessons and assessments, but nothing has ever been published, so every course screen is empty or blocked.
-- [ ] **Create from library** (admin Course authoring): pick board, grade and subject; the chapters become lessons, chapter objectives become lesson objectives; saved as a draft
-- [ ] **Teacher drafts** (Teaching studio → "New course"): for a subject they teach; add lessons, materials and assessments; "Send for publishing"
-- [ ] Admin review of course drafts in Content review: approve and publish, or send back with a comment. The author is told either way. The authoring teacher is added as course staff automatically
-- [ ] Question bank items can be added to a course assessment; a diagnostic (starting check) can be added per course
-- [ ] Course catalog shows courses for the child's grade and board first. A student can enrol; a parent can enrol their child from the child's page
-- [ ] My subjects: "A course is available for this subject" link when a published course matches
-- [ ] Replace the "This page cannot be shown yet" error on A08, A09, A10, A11, A13, A15, A16, A21 and Assessments with proper empty states that say what to do next ("No course yet → Open the course catalog", "Pick a lesson from My courses")
-- [ ] Check the full student path on a real published course: catalog → enrol → diagnostic → results → lesson → source evidence → practice → assessment attempt → result → recheck request → progress → exams & report cards → exam readiness
-- [ ] Check the full teacher path: course staff → Teaching studio → assignments & homework → marking queue → rubric review → exams & report cards → assessment design (blueprint and publish)
-- [ ] Assignments & homework and Exams & report cards also accept **connected learners** for a subject the teacher teaches, without needing a course
+## Phase 5: Academy courses working end to end (issues 12-28) — built 2026-12-26
+Built in `academy-courses.js` (pure logic, tests in `tests/academy-courses.test.js`), `academy-course-routes.js` (library build, send for review, review queue, catalog, parent enrolment; `setupAcademyCourses` adds the review and board/class columns), `server.js` (bank questions in checks, reviewer access, schoolwork for connected learners), `client/pages/course-authoring.js` (the Course authoring screen), and the course strips in `client/pages/my-subjects.js` and `client/pages/learning.js`. The review queue sits at the top of Course authoring, and Content review shows a count with a link to it. Super Admin counts as a reviewer: this organization has no admin or content accounts. "Build from the library" stays disabled until the library has chapters (today it has 0 for every board).
+- [x] **Create from library** (admin Course authoring): pick board, grade and subject; the chapters become lessons, chapter objectives become lesson objectives; saved as a draft
+- [x] **Teacher drafts** (Teaching studio → "New course"): for a subject they teach; add lessons, materials and assessments; "Send for publishing"
+- [x] Admin review of course drafts in Content review: approve and publish, or send back with a comment. The author is told either way. The authoring teacher is added as course staff automatically
+- [x] Question bank items can be added to a course assessment; a diagnostic (starting check) can be added per course
+- [x] Course catalog shows courses for the child's grade and board first. A student can enrol; a parent can enrol their child from the child's page
+- [x] My subjects: "A course is available for this subject" link when a published course matches
+- [x] Replace the "This page cannot be shown yet" error on A08, A09, A10, A11, A13, A15, A16, A21 and Assessments with proper empty states that say what to do next ("No course yet → Open the course catalog", "Pick a lesson from My courses")
+- [x] Check the full student path on a real published course: catalog → enrol → diagnostic → results → lesson → source evidence → practice → assessment attempt → result → recheck request → progress → exams & report cards → exam readiness
+- [x] Check the full teacher path: course staff → Teaching studio → assignments & homework → marking queue → rubric review → exams & report cards → assessment design (blueprint and publish)
+- [x] Assignments & homework and Exams & report cards also accept **connected learners** for a subject the teacher teaches, without needing a course
 
 ## Phase 6: Replace the generic submission forms with real features (issues 29-35)
 Old submissions on these screens stay readable and deletable in an "Archived submissions" panel.

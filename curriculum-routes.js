@@ -11,6 +11,7 @@ const {
   standardizeAcademicProfile, standardGradeLabel, standardBoardName, linkAcademicSubjects, subjectKey,
 } = require("./curriculum-library");
 const { parseCsvRows } = require("./curriculum-catalog-validation");
+const { courseMatch } = require("./academy-courses");
 const { buildLibraryExport, checkLibraryFile, applyLibrary } = require("./curriculum-transfer");
 
 const SEED_VERSION = "2026-12-22-library-v1";
@@ -1102,6 +1103,17 @@ function registerCurriculumRoutes(app, deps) {
       : [];
     const medium = academic?.medium || "";
     const listed = new Set(subjects.map((row) => subjectKey(row.name)));
+    // A published Academy course for a subject of this class (Phase 5), with the learner's enrolment.
+    const courses = academic ? (await pool.query(
+      `SELECT c.id,c.title,c.subject,c.grade,c.board_slug,c.grade_code,c.library_subject_id,e.status enrollment_status
+       FROM learning_courses c LEFT JOIN learning_enrollments e ON e.course_id=c.id AND e.learner_id=$2 AND e.tenant_id=c.tenant_id
+       WHERE c.tenant_id=$1 AND c.status='published' ORDER BY c.updated_at DESC`,
+      [req.user.tenant_id, learnerId],
+    ).catch(() => ({ rows: [] }))).rows.filter((course) => courseMatch(course, academic).forClass) : [];
+    const courseFor = (id, name) => {
+      const course = courses.find((item) => (id && item.library_subject_id === id) || subjectKey(item.subject) === subjectKey(name));
+      return course ? { id: course.id, title: course.title, enrolled: course.enrollment_status === "active" } : null;
+    };
     const typed = academic?.source === "library" ? academic.extraSubjects : academic?.subjects;
     res.set("Cache-Control", "no-store");
     res.json({
@@ -1116,7 +1128,7 @@ function registerCurriculumRoutes(app, deps) {
           const own = books.filter((book) => book.subject_id === subject.id);
           const inMedium = own.filter((book) => !medium || book.medium === medium || book.medium === "");
           return {
-            id: subject.id, name: subject.name, inLibrary: true,
+            id: subject.id, name: subject.name, inLibrary: true, course: courseFor(subject.id, subject.name),
             books: (inMedium.length ? inMedium : own).map((book) => ({
               id: book.id, title: book.title, medium: book.medium, officialUrl: book.official_url, chapters: book.chapters,
             })),
@@ -1124,7 +1136,7 @@ function registerCurriculumRoutes(app, deps) {
         }),
         ...(Array.isArray(typed) ? typed : [])
           .filter((name) => !listed.has(subjectKey(name)))
-          .map((name) => ({ id: null, name: String(name), inLibrary: false, books: [] })),
+          .map((name) => ({ id: null, name: String(name), inLibrary: false, books: [], course: courseFor(null, name) })),
       ],
     });
   });

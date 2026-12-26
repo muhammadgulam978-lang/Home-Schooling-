@@ -1,7 +1,8 @@
 // Child: My subjects (route #my-subjects). The subjects in the learner's
 // class, with their textbooks from the curriculum library.
 // Server: GET /api/curriculum/my-subjects, and GET /api/teach/my-exam-pathways for the
-// "Exams I'm preparing for" list the parent keeps. Styles: ms-* in client/styles/curriculum.css.
+// "Exams I'm preparing for" list the parent keeps. A subject with a published Academy course
+// links to it (Phase 5). Styles: ms-* in client/styles/curriculum.css.
 import { icon, escapeHtml, classText } from "../utils.js";
 import { currentApiUser } from "../session.js";
 import { epBadge, epEmptyState, epLoadingState, epPage, epStat } from "../components/ui-kit.js";
@@ -32,6 +33,8 @@ function subjectCard(subject, index) {
       ${subject.inLibrary ? "" : epBadge("Not in the library yet", "slate")}</header>
     ${subject.inLibrary && subject.id ? `<button class="ep-button ep-button-primary ms-chapters" type="button" data-ms-subject="${subject.id}">${icon("book-open")}Chapters, notes and practice</button>` : ""}
     ${books ? `<ul class="ms-books">${books}</ul>` : `<p class="ms-empty">${subject.inLibrary ? "No textbook is listed for this subject yet." : "EduPilot will add this subject's books after review."}</p>`}
+    ${subject.course ? `<div class="ms-course">${icon("graduation-cap")}<span class="ms-course-copy"><strong>${subject.course.enrolled ? "Your course" : "A course is available"}</strong><small>${escapeHtml(subject.course.title)}</small></span>
+      <button class="ep-button ep-button-secondary cl-small" type="button" data-ms-course="${escapeHtml(subject.course.id)}">${subject.course.enrolled ? "Continue" : "Open course"} ${icon("arrow")}</button></div>` : ""}
   </article>`;
 }
 
@@ -64,6 +67,12 @@ function renderPage(data, exams = []) {
 }
 
 document.addEventListener("click", (event) => {
+  const course = event.target.closest?.("[data-ms-course]");
+  if (course && window.location.hash.slice(1) === "my-subjects") {
+    sessionStorage.setItem("edupilotLearningCourseId", course.dataset.msCourse);
+    window.location.hash = "course-detail";
+    return;
+  }
   const button = event.target.closest?.("[data-ms-subject]");
   if (!button || window.location.hash.slice(1) !== "my-subjects") return;
   sessionStorage.setItem("edupilotLearnSubject", button.dataset.msSubject);

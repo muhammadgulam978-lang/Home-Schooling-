@@ -26,7 +26,7 @@ const {
   registerCurriculumRoutes, seedCurriculumLibrary, convertLegacyCurriculumValues, linkLearnerLibrarySubjects,
   checkLearnerCurriculum, recordCurriculumRequest, offeredLibrary, teacherOptionLists,
 } = require("./curriculum-routes");
-const { linkSubjectByHand } = require("./curriculum-library");
+const { linkSubjectByHand, subjectKey } = require("./curriculum-library");
 const {
   importMaxBytes, importMinTextChars, importFileKind, isImageKind, importImageUrl, extractImportText, parseAiJsonReply,
 } = require("./document-import");
@@ -36,6 +36,7 @@ const { registerLearningRoutes, setupLearning } = require("./curriculum-learning
 const { registerMaterialRoutes, setupMaterials } = require("./materials-routes");
 const { registerHomeTeachingRoutes, setupHomeTeaching, homePermissionAllows } = require("./home-teaching-routes");
 const { registerExamPathwayRoutes, setupExamPathways, startExamPathwayReminders } = require("./exam-pathway-routes");
+const { registerAcademyCourseRoutes, setupAcademyCourses } = require("./academy-course-routes");
 const { registerDocumentExportRoutes } = require("./document-export");
 const { normalizeAdminApplicationInput } = require("./admin-application-validation");
 const { normalizeSuperAdminBootstrapInput } = require("./super-admin-bootstrap-validation");
@@ -12014,7 +12015,7 @@ app.get("/api/learning/courses", authenticate, async (req, res) => {
   const result = await pool.query(
     `SELECT c.id,c.created_by,c.course_code,c.title,c.subject,c.grade,c.curriculum,c.description,
             c.content_origin,c.alignment_status,c.status,c.created_at,
-            c.public_listing,
+            c.public_listing,c.review_state,
             e.status AS enrollment_status,
             (SELECT COUNT(*)::int FROM learning_lessons l
              WHERE l.course_id=c.id AND l.status='published') AS lesson_count,
@@ -12090,13 +12091,15 @@ app.get("/api/learning/courses/:courseId", authenticate, async (req, res) => {
                    WHERE s.course_id=c.id AND s.staff_user_id=$3) AS assigned
      FROM learning_courses c
      WHERE c.id=$1 AND c.tenant_id=$2
-       AND (c.status='published' OR c.created_by=$3 OR $4 IN ('admin','system'))`,
+       AND (c.status='published' OR c.created_by=$3 OR $4 IN ('admin','system')
+         OR ($4='content' AND c.status='draft' AND c.review_state='submitted'))`,
     [courseId, req.user.tenant_id, req.user.id, req.user.role],
   );
   if (!result.rowCount) return res.status(404).json({ error: "Course not found." });
   const course = result.rows[0];
+  const reviewing = req.user.role === "content" && course.status === "draft" && course.review_state === "submitted";
   const isStaff = ["teacher", "tutor", "admin", "system", "content"].includes(req.user.role) &&
-    (["admin", "system"].includes(req.user.role) || course.created_by === req.user.id || await isLearningCourseStaff(courseId, req.user.id));
+    (["admin", "system"].includes(req.user.role) || reviewing || course.created_by === req.user.id || await isLearningCourseStaff(courseId, req.user.id));
   course.staff_access = isStaff;
   const showContent = isStaff || course.enrolled;
   const lessons = await pool.query(
@@ -12252,8 +12255,24 @@ app.post("/api/learning/courses/:courseId/assessments", authenticate, requireRol
   const { courseId } = req.params;
   const title = learningText(req.body.title, 180);
   const kind = learningText(req.body.kind, 20);
-  const questions = req.body.questions;
+  let questions = req.body.questions;
   const lessonId = req.body.lessonId || null;
+  // Or approved items from the question bank, in the order given.
+  const bankIds = Array.isArray(req.body.questionIds) ? [...new Set(req.body.questionIds.map(String))] : null;
+  if (bankIds) {
+    if (!bankIds.length || bankIds.length > 50 || bankIds.some((id) => !isLearningUuid(id))) {
+      return res.status(400).json({ error: "Choose 1 to 50 approved questions from the question bank." });
+    }
+    const bank = await pool.query(
+      `SELECT q.id,q.prompt,q.choices,q.answer_index,q.explanation,o.objective FROM learning_question_bank q
+       JOIN learning_curriculum_objectives o ON o.id=q.objective_id AND o.tenant_id=q.tenant_id
+       WHERE q.tenant_id=$1 AND q.id=ANY($2::uuid[]) AND q.status='approved' AND o.status='approved'
+       ORDER BY array_position($2::uuid[],q.id)`,
+      [req.user.tenant_id, bankIds],
+    );
+    if (bank.rowCount !== bankIds.length) return res.status(400).json({ error: "One of those questions isn't approved in the question bank." });
+    questions = bank.rows.map((row) => ({ prompt: row.prompt, choices: row.choices, answerIndex: row.answer_index, explanation: String(row.explanation || "").slice(0, 2000), objective: String(row.objective || "").trim().slice(0, 240) }));
+  }
   if (!isLearningUuid(courseId) || !title || !["diagnostic", "practice", "assessment"].includes(kind) ||
       !validateLearningQuestions(questions) || (lessonId && !isLearningUuid(lessonId))) {
     return res.status(400).json({ error: "Provide a valid title, kind, and set of multiple-choice questions." });
@@ -12322,8 +12341,15 @@ app.post("/api/learning/courses/:courseId/publish", authenticate, requireRole("c
       [courseId],
     );
     const published = await client.query(
-      "UPDATE learning_courses SET status='published',updated_at=NOW() WHERE id=$1 RETURNING id,title,status,alignment_status",
-      [courseId],
+      "UPDATE learning_courses SET status='published',review_state='none',reviewed_by=$2,reviewed_at=NOW(),updated_at=NOW() WHERE id=$1 RETURNING id,title,status,alignment_status",
+      [courseId, req.user.id],
+    );
+    // A teacher who wrote the course teaches it.
+    await client.query(
+      `INSERT INTO learning_course_staff(course_id,staff_user_id,assigned_by)
+       SELECT $1,u.id,$3 FROM users u WHERE u.id=$2 AND u.role IN ('teacher','tutor') AND u.educator_approval_status='approved'
+       ON CONFLICT (course_id,staff_user_id) DO NOTHING`,
+      [courseId, course.rows[0].created_by, req.user.id],
     );
     await client.query("COMMIT");
     await audit(req, "learning.course.publish", "learning_course", courseId);
@@ -12722,6 +12748,7 @@ registerLearningRoutes(app, {
 registerMaterialRoutes(app, { pool, authenticate, requireRole, audit, broadcast, rateLimit, uploadDirectory });
 registerHomeTeachingRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerExamPathwayRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
+registerAcademyCourseRoutes(app, { pool, authenticate, requireRole, audit, broadcast });
 registerDocumentExportRoutes(app, { authenticate, rateLimit });
 
 // Teach → Permissions: a parent can turn off the AI tutor for their child.
@@ -14139,13 +14166,22 @@ app.post("/api/learning/review-requests/:requestId/decision", authenticate, requ
 
 const schoolworkReadableRoles = ["student", "parent", "teacher", "tutor", "admin", "system"];
 
+// The educator responsible for a schoolwork item: its course's staff or, for work set
+// without a course (Phase 5), the teacher who set it while still connected to the learner.
+function schoolworkEducatorSql(item, learner, user) {
+  return `(EXISTS (SELECT 1 FROM learning_course_staff sw_staff WHERE sw_staff.course_id=${item}.course_id AND sw_staff.staff_user_id=${user})
+    OR (${item}.course_id IS NULL AND ${item}.created_by=${user} AND EXISTS (
+      SELECT 1 FROM educator_connection_requests sw_c
+      WHERE sw_c.tenant_id=${item}.tenant_id AND sw_c.teacher_id=${user} AND sw_c.learner_id=${learner} AND sw_c.status='accepted')))`;
+}
+
 async function querySchoolworkRecords(req, kind = null, gradedOnly = false) {
   if (!schoolworkReadableRoles.includes(req.user.role)) {
     throw Object.assign(new Error("This role cannot view schoolwork records."), { status: 403 });
   }
   return pool.query(
     `SELECT i.id,i.kind,i.title,i.description,i.starts_at,i.due_at,i.max_score,i.rubric_criteria,
-            c.id AS course_id,c.title AS course_title,c.subject,c.grade,
+            c.id AS course_id,COALESCE(c.title,'Home learning') AS course_title,COALESCE(c.subject,i.subject) AS subject,COALESCE(c.grade,'') AS grade,
             r.learner_id,u.name AS learner_name,
             latest.id AS submission_id,latest.submission_number,latest.response_text,
             latest.status AS submission_status,latest.score,latest.rubric_scores,latest.feedback,
@@ -14159,9 +14195,9 @@ async function querySchoolworkRecords(req, kind = null, gradedOnly = false) {
               WHERE sf.submission_id=latest.id
             ),'[]'::jsonb) AS submission_files
      FROM schoolwork_items i
-     JOIN learning_courses c ON c.id=i.course_id AND c.tenant_id=i.tenant_id
+     LEFT JOIN learning_courses c ON c.id=i.course_id AND c.tenant_id=i.tenant_id
      JOIN users creator ON creator.id=i.created_by AND creator.is_demo=false
-     JOIN users course_creator ON course_creator.id=c.created_by AND course_creator.is_demo=false
+     LEFT JOIN users course_creator ON course_creator.id=c.created_by
      JOIN schoolwork_recipients r ON r.item_id=i.id AND r.tenant_id=i.tenant_id
      JOIN users u ON u.id=r.learner_id
      LEFT JOIN LATERAL (
@@ -14174,6 +14210,7 @@ async function querySchoolworkRecords(req, kind = null, gradedOnly = false) {
      ) latest ON TRUE
      WHERE i.tenant_id=$1 AND i.status='published'
        AND u.is_demo=false
+       AND (i.course_id IS NULL OR (c.id IS NOT NULL AND course_creator.is_demo=false))
        AND ($4::text IS NULL OR i.kind=$4)
        AND (NOT $5::boolean OR latest.status='graded')
        AND (
@@ -14183,10 +14220,7 @@ async function querySchoolworkRecords(req, kind = null, gradedOnly = false) {
            WHERE f.tenant_id=i.tenant_id AND f.guardian_id=$3
              AND f.learner_id=r.learner_id AND f.revoked_at IS NULL
          ))
-         OR ($2 IN ('teacher','tutor') AND EXISTS (
-           SELECT 1 FROM learning_course_staff staff
-           WHERE staff.course_id=i.course_id AND staff.staff_user_id=$3
-         ))
+         OR ($2 IN ('teacher','tutor') AND ${schoolworkEducatorSql("i", "r.learner_id", "$3")})
          OR $2 IN ('admin','system')
        )
      ORDER BY i.due_at DESC,u.name,i.created_at DESC`,
@@ -14202,6 +14236,14 @@ app.get("/api/schoolwork", authenticate, async (req, res) => {
   const result = await querySchoolworkRecords(req, kind);
   res.json({ items: result.rows });
 });
+
+// Connected learners a teacher can set work for without a course: the subjects the family gave them.
+async function schoolworkConnectedLearners(req) {
+  if (!["teacher", "tutor"].includes(req.user.role)) return [];
+  return (await teacherLearners(req.user.tenant_id, req.user.id))
+    .filter((learner) => learner.connected && learner.mySubjects.length)
+    .map((learner) => ({ id: learner.id, name: learner.name, grade: learner.grade, subjects: learner.mySubjects }));
+}
 
 app.get("/api/schoolwork/courses", authenticate, requireRole("teacher", "tutor", "admin", "system"), async (req, res) => {
   const result = await pool.query(
@@ -14219,20 +14261,25 @@ app.get("/api/schoolwork/courses", authenticate, requireRole("teacher", "tutor",
      ORDER BY c.title`,
     [req.user.tenant_id, req.user.role, req.user.id],
   );
-  res.json({ courses: result.rows });
+  res.json({ courses: result.rows, connectedLearners: await schoolworkConnectedLearners(req) });
 });
 
 app.post("/api/schoolwork", authenticate, requireRole("teacher", "tutor", "admin", "system"), async (req, res) => {
   const kind = learningText(req.body.kind, 20);
   const title = learningText(req.body.title, 180);
   const description = learningText(req.body.description, 4000);
-  const courseId = req.body.courseId;
+  const courseId = req.body.courseId || null;
+  // Without a course: connected learners and one subject the family gave this teacher.
+  const forLearners = !courseId && Array.isArray(req.body.learnerIds);
+  const learnerIds = forLearners ? [...new Set(req.body.learnerIds.map(Number))] : [];
+  const subject = forLearners ? learningText(req.body.subject, 100) : "";
   const maxScore = Number(req.body.maxScore);
   const criteria = normalizeRubricCriteria(req.body.rubricCriteria, maxScore);
   const startsAt = kind === "exam" ? new Date(req.body.startsAt) : null;
   const dueAt = new Date(req.body.dueAt);
   const now = Date.now();
-  if (!isLearningUuid(courseId) || !["assignment", "exam"].includes(kind) || !title
+  if ((forLearners ? !subject || !learnerIds.length || learnerIds.length > 50 || learnerIds.some((id) => !Number.isSafeInteger(id) || id < 1) : !isLearningUuid(courseId))
+      || !["assignment", "exam"].includes(kind) || !title
       || !Number.isInteger(maxScore) || maxScore < 1 || maxScore > 1000
       || !criteria
       || Number.isNaN(dueAt.getTime()) || dueAt.getTime() <= now
@@ -14242,11 +14289,19 @@ app.post("/api/schoolwork", authenticate, requireRole("teacher", "tutor", "admin
     return res.status(400).json({ error: "Provide a title, published course, valid future deadline, and maximum score from 1 to 1000. Rubric criteria must be valid and total exactly the maximum score. Exams also need a valid start time before their deadline." });
   }
 
+  let connectedRecipients = null;
+  if (forLearners) {
+    const mine = await schoolworkConnectedLearners(req);
+    const allowed = learnerIds.every((id) => mine.some((learner) => learner.id === id
+      && learner.subjects.some((name) => subjectKey(name) === subjectKey(subject))));
+    if (!allowed) return res.status(403).json({ error: `Choose learners whose family gave you ${subject}.` });
+    connectedRecipients = learnerIds;
+  }
   const client = await pool.connect();
   const itemId = crypto.randomUUID();
   try {
     await client.query("BEGIN");
-    const course = await client.query(
+    const course = connectedRecipients ? { rowCount: 1, rows: [{ id: null, title: subject }] } : await client.query(
       `SELECT c.id,c.title
        FROM learning_courses c
        WHERE c.id=$1 AND c.tenant_id=$2 AND c.status='published'
@@ -14261,7 +14316,7 @@ app.post("/api/schoolwork", authenticate, requireRole("teacher", "tutor", "admin
       await client.query("ROLLBACK");
       return res.status(404).json({ error: "Published course not found or not assigned to your educator account." });
     }
-    const learners = await client.query(
+    const learners = connectedRecipients ? { rowCount: connectedRecipients.length, rows: connectedRecipients.map((id) => ({ learner_id: id })) } : await client.query(
       `SELECT e.learner_id
        FROM learning_enrollments e
        JOIN users learner ON learner.id=e.learner_id
@@ -14275,10 +14330,10 @@ app.post("/api/schoolwork", authenticate, requireRole("teacher", "tutor", "admin
     }
     await client.query(
       `INSERT INTO schoolwork_items
-         (id,tenant_id,course_id,created_by,kind,title,description,starts_at,due_at,max_score,rubric_criteria)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)`,
+         (id,tenant_id,course_id,created_by,kind,title,description,starts_at,due_at,max_score,rubric_criteria,subject)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12)`,
       [itemId, req.user.tenant_id, courseId, req.user.id, kind, title, description,
-        startsAt?.toISOString() ?? null, dueAt.toISOString(), maxScore, JSON.stringify(criteria)],
+        startsAt?.toISOString() ?? null, dueAt.toISOString(), maxScore, JSON.stringify(criteria), subject],
     );
     await client.query(
       `INSERT INTO schoolwork_recipients(item_id,tenant_id,learner_id)
@@ -14378,10 +14433,11 @@ app.post(
       );
       const notifications = await client.query(
         `INSERT INTO notifications(user_id,title,body)
-         SELECT DISTINCT staff.staff_user_id,$2,$3
-         FROM schoolwork_items i
-         JOIN learning_course_staff staff ON staff.course_id=i.course_id
-         WHERE i.id=$1
+         SELECT DISTINCT educator.user_id,$2,$3 FROM (
+           SELECT staff.staff_user_id user_id FROM schoolwork_items i
+           JOIN learning_course_staff staff ON staff.course_id=i.course_id WHERE i.id=$1
+           UNION SELECT i.created_by FROM schoolwork_items i WHERE i.id=$1 AND i.course_id IS NULL
+         ) educator
          RETURNING id,user_id,title,body,read_at,created_at`,
         [item.id, "Learner submitted schoolwork", `${req.user.name} submitted ${item.title}.`],
       );
@@ -14460,8 +14516,8 @@ app.post("/api/schoolwork/submissions/:submissionId/review", authenticate, requi
     }
     if (!["admin", "system"].includes(req.user.role)) {
       const assigned = await client.query(
-        "SELECT 1 FROM learning_course_staff WHERE course_id=$1 AND staff_user_id=$2",
-        [submission.course_id, req.user.id],
+        `SELECT 1 FROM schoolwork_items i WHERE i.id=$1 AND ${schoolworkEducatorSql("i", "$3", "$2")}`,
+        [submission.item_id, req.user.id, submission.learner_id],
       );
       if (!assigned.rowCount) {
         await client.query("ROLLBACK");
@@ -14625,10 +14681,7 @@ app.get("/api/schoolwork/submissions/:submissionId/files/:uploadId", authenticat
              AND f.learner_id=s.learner_id AND f.revoked_at IS NULL
              AND learner.account_approval_status='approved'
          ))
-         OR ($5 IN ('teacher','tutor') AND EXISTS (
-           SELECT 1 FROM learning_course_staff staff
-           WHERE staff.course_id=i.course_id AND staff.staff_user_id=$4
-         ))
+         OR ($5 IN ('teacher','tutor') AND ${schoolworkEducatorSql("i", "s.learner_id", "$4")})
          OR $5 IN ('admin','system')
        )`,
     [req.params.submissionId, Number(req.params.uploadId), req.user.tenant_id, req.user.id, req.user.role],
@@ -18693,6 +18746,7 @@ async function start() {
   await setupMaterials(pool);
   await setupHomeTeaching(pool);
   await setupExamPathways(pool);
+  await setupAcademyCourses(pool);
   startExamPathwayReminders(pool, broadcast);
   const host = process.env.HOST || (isProduction ? "0.0.0.0" : "127.0.0.1");
   void syncConnectionChats().catch((error) => console.error("[chats] start-up sync failed:", error.message));

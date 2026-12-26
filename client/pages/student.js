@@ -4,6 +4,7 @@ import { registerDownload, downloadButton, block, chart } from "../components/do
 import {
   epActionCard, epArt, epBadge, epEmptyState, epIconBadge, epLoadingState, epNotice, epPage, epProgress, epRecord, epStat,
 } from "../components/ui-kit.js";
+import { renderCourseAuthoring, handleCourseAuthoringClick, handleCourseAuthoringForm } from "./course-authoring.js";
 
 const epLoading = (label) => epPage(epLoadingState(label));
 
@@ -554,10 +555,10 @@ export function learningCourseCard(course, enrolledView = false) {
   return `<article class="ep-card ep-course-card">
     ${epArt()}
     <div class="ep-course-copy">
-      <div class="ep-badges">${epBadge(`${course.subject} · ${course.grade}`)}${enrolled ? epBadge("Enrolled", "green", "circle-check") : epBadge("Free to enroll", "teal")}</div>
+      <div class="ep-badges">${epBadge(`${course.subject} · ${course.grade}`)}${course.forSubject ? epBadge("Your subject", "purple", "target") : ""}${enrolled ? epBadge("Enrolled", "green", "circle-check") : epBadge("Free to enroll", "teal")}</div>
       <h3>${escapeHtml(course.title)}</h3>
       <p>${escapeHtml(course.description || "No course description has been provided.")}</p>
-      <p class="ep-caption">${escapeHtml(course.curriculum)} · Alignment: ${escapeHtml(String(course.alignment_status).replaceAll("_", " "))}</p>
+      <p class="ep-caption">${escapeHtml(course.curriculum)}${course.alignment_status ? ` · Alignment: ${escapeHtml(String(course.alignment_status).replaceAll("_", " "))}` : ""}</p>
       ${enrolled && total ? epProgress(done, total, `${done} of ${total} lessons completed`) : `<p class="ep-caption">${total} lesson${total === 1 ? "" : "s"}</p>`}
       <div class="ep-actions"><button class="ep-button ep-button-primary" type="button" data-action="open-learning-course" data-course-id="${escapeHtml(course.id)}">Open course ${icon("arrow")}</button>
       ${canEnroll ? `<button class="ep-button ep-button-secondary" type="button" data-action="enroll-learning-course" data-course-id="${escapeHtml(course.id)}">Enroll</button>` : ""}</div>
@@ -655,6 +656,15 @@ export function renderLearningResultReview(data) {
   return `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("help")}<span>Requests are sent to educators assigned to the course and appear in their review queue. Only a teacher-reviewed, non-diagnostic result can be rechecked. An educator may confirm the score, update it, or decline with an explanation.</span></div>
     <section class="learning-review-list">${items || '<section class="ep-card ep-message"><h2>No results available for review</h2><p>Submit an assessment and wait for an educator review before requesting a recheck.</p><a class="ep-button ep-button-primary" href="#assessments">Open assessments</a></section>'}</section>`;
 }
+
+// A screen that needs a course, lesson, check or result the learner hasn't picked yet:
+// shown as an empty state with the next step, not as an error.
+function emptyRoute(title, text, href, label) {
+  return Object.assign(new Error(text), { empty: { title, text, href, label } });
+}
+const noCourseYet = () => (["student", "parent"].includes(currentApiUser()?.role || sessionStorage.getItem("edupilotRole"))
+  ? emptyRoute("No course yet", "Join a course from the catalog. Its lessons, checks and practice then appear here.", "#courses", "Open the course catalog")
+  : emptyRoute("No published course yet", "Courses appear here once one is published. Build one in Course authoring.", "#academic-studio", "Open Course authoring"));
 
 export function learningServiceError(message) {
   return epPage(`<section class="ep-card ep-gate">${epIconBadge("info", "orange")}<h2>This page cannot be shown yet</h2><p role="alert">${escapeHtml(message)}</p><a class="ep-button ep-button-secondary" href="#${window.appShared.workspaceHomeRoute()}">Back to workspace ${icon("arrow")}</a></section>`);
@@ -789,10 +799,10 @@ export async function renderLearningService(route) {
     if (route === "source-viewer") {
       const courseId = sessionStorage.getItem(learningContextKeys.course);
       const lessonId = sessionStorage.getItem(learningContextKeys.lesson);
-      if (!courseId || !lessonId) throw new Error("Open a published course lesson first to view its source evidence.");
-      const data = await window.edupilotApi.request(`/api/learning/courses/${encodeURIComponent(courseId)}`);
+      if (!courseId || !lessonId) throw emptyRoute("No lesson open", "Open a lesson from one of your courses to see where its content comes from.", "#learner-catalog", "My courses");
+      const data = await window.edupilotApi.request(`/api/learning/courses/${encodeURIComponent(courseId)}`).catch(() => { throw noCourseYet(); });
       const lesson = data.lessons.find((item) => item.id === lessonId);
-      if (!lesson || !lesson.content) throw new Error("This lesson is unavailable. Enroll in its course or select another lesson.");
+      if (!lesson || !lesson.content) throw emptyRoute("Lesson not available", "Enrol in its course, or pick another lesson from My courses.", "#learner-catalog", "My courses");
       const sourceLink = lesson.source_url
         ? `<a class="ep-button ep-button-secondary" href="${escapeHtml(lesson.source_url)}" target="_blank" rel="noopener noreferrer">Open author-provided source ${icon("arrow")}</a>`
         : "";
@@ -829,6 +839,17 @@ export async function renderLearningService(route) {
         const data = await window.edupilotApi.request("/api/learning/result-review");
         content = renderLearningResultReview(data);
       }
+    } else if (route === "courses" && (currentApiUser()?.role || sessionStorage.getItem("edupilotRole")) === "student") {
+      // The learner's own subjects first, then their class, then everything else.
+      const data = await window.edupilotApi.request("/api/learning/catalog");
+      const grid = (items) => `<div class="ep-grid ep-grid-2 ep-course-grid">${items.map((course) => learningCourseCard(course)).join("")}</div>`;
+      const mine = data.courses.filter((course) => course.forClass);
+      const others = data.courses.filter((course) => !course.forClass);
+      const classLabel = [data.learner?.grade, data.learner?.board].filter(Boolean).join(" · ");
+      content = `${originalContentNotice}
+        ${!data.courses.length ? epEmptyState({ title: "No courses available yet", text: "When your school publishes a course, it appears here and you can join it for free.", action: '<a class="ep-button ep-button-secondary" href="#my-subjects">Open My subjects</a>' }) : ""}
+        ${mine.length ? panel(`For your class${classLabel ? ` · ${escapeHtml(classLabel)}` : ""}`, grid(mine), "", "course") : data.courses.length && classLabel ? noticeLine(`No course is published for ${escapeHtml(classLabel)} yet. Other courses are below.`) : ""}
+        ${others.length ? panel(mine.length ? "More courses" : "All courses", grid(others), "", "course") : ""}`;
     } else if (route === "courses" || route === "learner-catalog") {
       const data = await window.edupilotApi.request("/api/learning/courses");
       const courses = route === "learner-catalog"
@@ -849,11 +870,15 @@ export async function renderLearningService(route) {
       let courseId = sessionStorage.getItem(learningContextKeys.course);
       if (!courseId) {
         const courses = await window.edupilotApi.request("/api/learning/courses");
-        courseId = courses.courses.find((course) => course.status === "published")?.id;
+        courseId = (courses.courses.find((course) => course.enrollment_status === "active" && course.status === "published")
+          || courses.courses.find((course) => course.status === "published"))?.id;
         if (courseId) sessionStorage.setItem(learningContextKeys.course, courseId);
       }
-      if (!courseId) throw new Error("No published learning course is available.");
-      const courseData = await window.edupilotApi.request(`/api/learning/courses/${encodeURIComponent(courseId)}`);
+      if (!courseId) throw noCourseYet();
+      const courseData = await window.edupilotApi.request(`/api/learning/courses/${encodeURIComponent(courseId)}`).catch(() => {
+        sessionStorage.removeItem(learningContextKeys.course);
+        throw noCourseYet();
+      });
       const course = courseData.course;
       const currentRole = sessionStorage.getItem("edupilotRole");
       const enrolled = Boolean(course.enrolled);
@@ -870,7 +895,7 @@ export async function renderLearningService(route) {
         const lessonId = sessionStorage.getItem(learningContextKeys.lesson);
         const index = courseData.lessons.findIndex((item) => item.id === lessonId);
         const lesson = courseData.lessons[index];
-        if (!lesson || !lesson.content) throw new Error("Open a lesson from a course you are enrolled in.");
+        if (!lesson || !lesson.content) throw emptyRoute("Pick a lesson", "Choose a lesson from your course to open it here.", "#course-detail", "Course overview");
         const done = lesson.progress_status === "completed";
         const next = courseData.lessons[index + 1];
         content = `<div class="ep-lesson-layout">
@@ -904,7 +929,7 @@ export async function renderLearningService(route) {
         const assessmentData = assessmentId
           ? await window.edupilotApi.request(`/api/learning/assessments/${encodeURIComponent(assessmentId)}`)
           : null;
-        if (!assessmentData) throw new Error("Choose an assessment from the course page first.");
+        if (!assessmentData) throw emptyRoute("No check chosen", "Choose a check from the course page to start it.", "#course-detail", "Course overview");
         const assessment = assessmentData.assessment;
         content = `${noticeLine(assessment.kind === "diagnostic" ? "This is a starting check. It is not graded." : "Answers are checked automatically, then stay provisional until a teacher or tutor reviews the result.")}
           ${panel(escapeHtml(assessment.title), `<form class="ep-form" data-form="learning-assessment-attempt" data-assessment-id="${escapeHtml(assessment.id)}" data-assessment-kind="${escapeHtml(assessment.kind)}">
@@ -918,7 +943,7 @@ export async function renderLearningService(route) {
         content = `${window.appShared.renderSchoolworkReport(reportData.rows, "parent")}<p class="ep-caption">${escapeHtml(reportData.notice)}</p>`;
       } else if (route === "results") {
         const attemptId = sessionStorage.getItem(learningContextKeys.attempt);
-        if (!attemptId) throw new Error("No submitted learning result is selected.");
+        if (!attemptId) throw emptyRoute("No result chosen", "Your submitted checks are listed in your learning report.", "#progress", "Learning report");
         const data = await window.edupilotApi.request(`/api/learning/attempts/${encodeURIComponent(attemptId)}`);
         const attempt = data.attempt;
         const isDiagnostic = attempt.assessment.kind === "diagnostic";
@@ -983,29 +1008,16 @@ export async function renderLearningService(route) {
           <div>${review.questions.map((question, index) => `<div class="review-question"><strong>${index + 1}. ${escapeHtml(question.prompt)}</strong><small>Selected: ${escapeHtml(question.choices[question.selectedIndex] ?? "No answer")} · Correct: ${escapeHtml(question.choices[question.answerIndex])}</small><small>${escapeHtml(question.explanation)}</small></div>`).join("")}</div>
           <form class="ep-form" data-form="learning-review" data-attempt-id="${escapeHtml(review.attemptId)}"><div class="ep-fields"><label class="ep-field"><span>Decision</span><select name="decision"><option value="approved">Approve reviewed result</option><option value="needs_revision">Return for revision</option></select></label><label class="ep-field"><span>Final score (0–100)</span><input type="number" name="finalScore" min="0" max="100" step="1" value="${review.autoScore}" required></label><label class="ep-field"><span>Review feedback</span><textarea name="feedback" rows="2" maxlength="1000" required></textarea></label></div><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Save review ${icon("arrow")}</button></div></form></article>`).join("") : '<section class="ep-card ep-message"><h2>Review queue is clear</h2><p>No pending attempts exist for courses assigned to you.</p></section>'}</section>`;
     } else if (route === "academic-studio") {
-      const [data, staffData] = await Promise.all([
-        window.edupilotApi.request("/api/learning/courses"),
-        sessionStorage.getItem("edupilotRole") === "admin"
-          ? window.edupilotApi.request("/api/learning/staff")
-          : Promise.resolve({ staff: [] }),
-      ]);
-      const isAdmin = sessionStorage.getItem("edupilotRole") === "admin";
-      const courses = data.courses.filter((course) => isAdmin || course.status !== "published" || course.created_by === currentApiUserId());
-      const selectedId = sessionStorage.getItem(learningContextKeys.authorCourse);
-      const selected = courses.find((course) => course.id === selectedId);
-      content = `<div class="ep-notice ep-notice-line ep-tone-blue">${icon("help")}<span>Authors submit original content. Publishing makes it available in your organization but does not certify curriculum alignment. A separate content reviewer must publish content-authored drafts.</span></div>
-        <section class="ep-panel">${window.appShared.panelHeader("Create a course draft")}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="learning-course-create"><div class="ep-fields"><label class="ep-field"><span>Course code</span><input name="courseCode" maxlength="64" required></label><label class="ep-field"><span>Title</span><input name="title" maxlength="180" required></label><label class="ep-field"><span>Subject</span><input name="subject" maxlength="100" required></label><label class="ep-field"><span>Grade</span><input name="grade" maxlength="80" required></label><label class="ep-field"><span>Curriculum mapping label</span><input name="curriculum" maxlength="180" placeholder="Mapping status remains unverified" required></label><label class="ep-field"><span>Description</span><textarea name="description" rows="2" maxlength="1200"></textarea></label></div><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Create draft ${icon("arrow")}</button></div></form></div></section>
-        <section class="ep-panel">${window.appShared.panelHeader("Drafts and authored courses")}<div class="ep-card ep-panel-body">${courses.length ? courses.map((course) => `<article class="ep-record"><span class="ep-record-copy"><strong>${escapeHtml(course.title)}</strong><small>${escapeHtml(course.course_code)} · ${escapeHtml(course.status)} · ${escapeHtml(course.alignment_status)}${isAdmin ? ` · ${course.public_listing ? "Publicly listed" : "Private listing"}` : ""}</small></span><button class="ep-button ep-button-secondary" type="button" data-action="select-author-course" data-course-id="${escapeHtml(course.id)}">Manage content</button>${isAdmin && course.status === "published" ? `<button class="ep-button ep-button-secondary" type="button" data-action="toggle-learning-public-course" data-course-id="${escapeHtml(course.id)}" data-public-listing="${course.public_listing}">${course.public_listing ? "Remove public listing" : "List publicly"}</button>` : ""}</article>`).join("") : "<p>No drafts yet.</p>"}</div></section>
-        ${selected ? `<section class="ep-panel">${window.appShared.panelHeader(`Add lesson · ${escapeHtml(selected.title)}`)}<div class="ep-card ep-panel-body"><form class="ep-form" data-form="learning-lesson-create" data-course-id="${escapeHtml(selected.id)}"><div class="ep-fields"><label class="ep-field"><span>Sequence number</span><input type="number" name="sequence" min="1" step="1" required></label><label class="ep-field"><span>Lesson title</span><input name="title" maxlength="180" required></label><label class="ep-field"><span>Summary</span><input name="summary" maxlength="1000"></label><label class="ep-field"><span>Estimated minutes</span><input type="number" name="estimatedMinutes" min="1" max="240" value="10" required></label><label class="ep-field"><span>Objectives · one per line</span><textarea name="objectives" rows="3"></textarea></label><label class="ep-field"><span>Original lesson content</span><textarea name="content" rows="8" maxlength="20000" required></textarea></label><label class="ep-field"><span>Source title or publisher</span><input name="sourceLabel" maxlength="180"></label><label class="ep-field"><span>Source URL · HTTPS only</span><input name="sourceUrl" type="url" maxlength="1000" placeholder="https://..."></label><label class="ep-field"><span>Edition / publication date</span><input name="sourceEdition" maxlength="160"></label><label class="ep-field"><span>Page or section</span><input name="sourcePage" maxlength="120"></label><label class="ep-field"><span>Rights / license reference</span><input name="licenseReference" maxlength="1000"></label><label class="ep-field"><span>Provenance notes</span><textarea name="provenanceNote" rows="2" maxlength="1200"></textarea></label></div><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Save draft lesson ${icon("arrow")}</button></div></form>
-        <form class="ep-form" data-form="learning-assessment-create" data-course-id="${escapeHtml(selected.id)}"><h3>Add assessment</h3><label class="ep-field"><span>Assessment title</span><input name="title" maxlength="180" required></label><label class="ep-field"><span>Type</span><select name="kind"><option value="practice">Practice</option><option value="diagnostic">Diagnostic</option><option value="assessment">Assessment</option></select></label><label class="ep-field"><span>Questions JSON</span><textarea name="questions" rows="8" required placeholder='[{"prompt":"Question","choices":["A","B"],"answerIndex":0,"explanation":"Why","objective":"Skill"}]'></textarea></label><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-primary" type="submit">Save draft assessment ${icon("arrow")}</button></div></form>
-        ${sessionStorage.getItem("edupilotRole") === "admin" ? `<form class="ep-form" data-form="learning-staff-assign" data-course-id="${escapeHtml(selected.id)}"><h3>Assign teacher or tutor</h3><label class="ep-field"><span>Course staff</span><select name="staffUserId" required><option value="">Choose staff</option>${staffData.staff.map((staff) => `<option value="${staff.id}">${escapeHtml(staff.name)} · ${escapeHtml(staff.role)}</option>`).join("")}</select></label><div class="ep-form-footer"><p class="mock-feedback" role="status"></p><button class="ep-button ep-button-secondary" type="submit">Assign reviewer</button></div></form>` : ""}
-        ${selected.status === "draft" ? `<button class="ep-button ep-button-secondary" type="button" data-action="publish-learning-course" data-course-id="${escapeHtml(selected.id)}">Submit for publication ${icon("arrow")}</button>` : ""}</div></section>` : ""}`;
+      content = await renderCourseAuthoring();
     }
     if (window.location.hash.slice(1) !== initialRoute) return;
     app.innerHTML = window.appShared.renderShell(epPage(content), titles[route], subtitle);
   } catch (error) {
     if (window.location.hash.slice(1) !== initialRoute) return;
-    app.innerHTML = window.appShared.renderShell(learningServiceError(error.message), titles[route], subtitle);
+    const empty = error.empty
+      ? epPage(epEmptyState({ title: error.empty.title, text: error.empty.text, action: `<a class="ep-button ep-button-primary" href="${error.empty.href}">${escapeHtml(error.empty.label)} ${icon("arrow")}</a>` }))
+      : learningServiceError(error.message);
+    app.innerHTML = window.appShared.renderShell(empty, titles[route], subtitle);
   }
 }
 
@@ -1013,6 +1025,7 @@ export async function handleLearningServiceClick(actionButton, action) {
   if (!action || (!action.includes("learning-") && action !== "select-author-course")) return false;
   const courseId = actionButton.dataset.courseId;
   try {
+    if (await handleCourseAuthoringClick(actionButton, action)) return true;
     if (action === "open-learning-course") {
       sessionStorage.setItem(learningContextKeys.course, courseId);
       window.location.hash = "course-detail";
@@ -1058,7 +1071,7 @@ export async function handleLearningServiceClick(actionButton, action) {
       window.render();
     } else if (action === "publish-learning-course") {
       await window.edupilotApi.request(`/api/learning/courses/${encodeURIComponent(courseId)}/publish`, { method: "POST" });
-      window.appShared.showDemoToast("Course published. Curriculum alignment remains unverified.");
+      window.appShared.showDemoToast("Course published. Learners can now enrol.");
       window.render();
     } else if (action === "toggle-learning-public-course") {
       const publicListing = actionButton.dataset.publicListing !== "true";
@@ -1085,7 +1098,7 @@ export async function handleLearningServiceForm(form) {
     "learning-assessment-attempt", "learning-review", "learning-course-create",
     "learning-lesson-create", "learning-assessment-create", "learning-staff-assign",
     "learning-study-plan", "learning-readiness", "learning-result-review",
-    "learning-result-review-decision",
+    "learning-result-review-decision", "learning-course-from-library",
   ].includes(form.dataset.form)) return false;
   const feedback = form.querySelector(".mock-feedback");
   const submitButton = form.querySelector('button[type="submit"]');
@@ -1169,11 +1182,15 @@ export async function handleLearningServiceForm(form) {
       );
       window.appShared.showDemoToast("Teacher review saved to the learning record.");
       window.render();
+    } else if (await handleCourseAuthoringForm(form, values)) {
+      return true;
     } else if (form.dataset.form === "learning-course-create") {
+      const typedCode = String(values.get("courseCode") || "").trim().toUpperCase();
+      const madeCode = `${String(values.get("subject") || "COURSE").toUpperCase().replace(/[^A-Z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 20)}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
       const data = await window.edupilotApi.request("/api/learning/courses", {
         method: "POST",
         body: JSON.stringify({
-          courseCode: String(values.get("courseCode") || ""),
+          courseCode: typedCode || madeCode,
           title: String(values.get("title") || ""),
           subject: String(values.get("subject") || ""),
           grade: String(values.get("grade") || ""),
@@ -1182,7 +1199,7 @@ export async function handleLearningServiceForm(form) {
         }),
       });
       sessionStorage.setItem(learningContextKeys.authorCourse, data.course.id);
-      window.appShared.showDemoToast("Draft course created. Add lessons and an assessment before review.");
+      window.appShared.showDemoToast("Draft created. Add lessons and at least one check.");
       window.render();
     } else if (form.dataset.form === "learning-lesson-create") {
       const objectives = String(values.get("objectives") || "").split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
@@ -1204,23 +1221,6 @@ export async function handleLearningServiceForm(form) {
         }),
       });
       window.appShared.showDemoToast("Draft lesson saved.");
-      window.render();
-    } else if (form.dataset.form === "learning-assessment-create") {
-      let questions;
-      try {
-        questions = JSON.parse(String(values.get("questions") || ""));
-      } catch {
-        throw new Error("Questions must be valid JSON.");
-      }
-      await window.edupilotApi.request(`/api/learning/courses/${encodeURIComponent(form.dataset.courseId)}/assessments`, {
-        method: "POST",
-        body: JSON.stringify({
-          title: String(values.get("title") || ""),
-          kind: String(values.get("kind") || ""),
-          questions,
-        }),
-      });
-      window.appShared.showDemoToast("Draft assessment saved. Correct answers remain server-side during learner attempts.");
       window.render();
     } else if (form.dataset.form === "learning-staff-assign") {
       await window.edupilotApi.request(`/api/learning/courses/${encodeURIComponent(form.dataset.courseId)}/staff`, {

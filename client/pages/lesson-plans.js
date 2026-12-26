@@ -5,7 +5,7 @@
 // Server: /api/lesson-plans* in curriculum-learning-routes.js. Styles: lp-* in client/styles/learning.css.
 import { icon, escapeHtml } from "../utils.js";
 import { currentApiUserId } from "../session.js";
-import { epBadge, epEmptyState, epLoadingState, epPage, epStat, epNotice, epAvatar } from "../components/ui-kit.js";
+import { epBadge, epEmptyState, epLoadingState, epPage, epRecord, epStat, epNotice, epAvatar } from "../components/ui-kit.js";
 import { loadCurriculumOptions, curriculumOptions } from "../components/curriculum-picker.js";
 import {
   api, toast, currentRoute, role, isEducator, lessonTypeLabels, planBadge, objectiveInfo,
@@ -36,7 +36,7 @@ const state = {
 };
 
 function shell(route, content) {
-  const [title, subtitle] = titles[route];
+  const [title, subtitle] = route === "lesson-plans" && role() === "student" ? ["My lessons", "PLANNED BY YOUR PARENTS AND TEACHERS"] : titles[route];
   document.querySelector("#app").innerHTML = window.appShared.renderShell(epPage(`<div class="lh-page lp-page">${content}</div>`), title, subtitle);
 }
 
@@ -144,8 +144,9 @@ function planDocument(plan, { includePrivate = false } = {}) {
   };
 }
 
-const buildPlan = ({ includePrivate }) => planDocument(state.plan.plan, { includePrivate });
-buildPlan.hasPrivate = () => Boolean(state.plan?.mine && state.plan.plan.privateNotes);
+// id: a plan on the list; without it, the open plan.
+const buildPlan = ({ id, includePrivate }) => planDocument(id ? state.list.plans.find((plan) => plan.id === id) : state.plan.plan, { includePrivate });
+buildPlan.hasPrivate = () => Boolean(currentRoute() === "lesson-plan" && state.plan?.mine && state.plan.plan.privateNotes);
 registerDownload("lesson-plan", buildPlan);
 
 const weekPlans = (plans, start) => plans.filter((plan) => plan.scheduledAt && plan.status !== "cancelled"
@@ -163,9 +164,9 @@ registerDownload("lesson-plans", () => {
   if (!plans.length) throw new Error("There are no lesson plans to export here.");
   const range = state.tab === "week" ? `Week of ${formatDay(start, { day: "numeric", month: "long", year: "numeric" })}` : tabsFor().find(([key]) => key === state.tab)[1];
   return {
-    title: "Lesson plans",
-    subtitle: range,
-    fileName: `Lesson plans - ${range}`,
+    title: role() === "student" ? "My lessons" : "Lesson plans",
+    subtitle: role() === "student" ? "" : range,
+    fileName: role() === "student" ? "My lessons" : `Lesson plans - ${range}`,
     meta: [["Plans", String(plans.length)]],
     lessons: plans.slice(0, fullPlansInExport).map(planLesson),
     blocks: [
@@ -189,6 +190,7 @@ registerDownload("lesson-plans", () => {
 /* ================= List ================= */
 
 function tabsFor() {
+  if (role() === "student") return [["mine", "My lessons", "presentation"]];
   if (role() === "admin") return [["academy", "Academy plans", "layers"]];
   if (role() === "system") return [["samples", "Sample plans", "book-open"], ["academy", "All lesson plans", "layers"]];
   return [["week", "Week", "calendar"], ["list", "All my plans", "clipboard-list"], ["samples", "Sample plans", "book-open"]];
@@ -204,10 +206,11 @@ function planCard(plan, { compact = false } = {}) {
     <h3>${escapeHtml(plan.title)}</h3>
     <p class="lp-card-line">${icon("book")}${escapeHtml(chapterLine(plan))}</p>
     ${plan.isSample ? "" : `<p class="lp-card-line">${icon("clock")}${escapeHtml(formatWhen(plan.scheduledAt))}</p>`}
-    ${plan.learners?.length ? `<p class="lp-card-line lp-learners">${plan.learners.slice(0, 4).map((learner) => epAvatar(learner.name)).join("")}<span>${escapeHtml(plan.learners.map((learner) => learner.name).join(", "))}</span></p>` : ""}
+    ${plan.learners?.length && role() !== "student" ? `<p class="lp-card-line lp-learners">${plan.learners.slice(0, 4).map((learner) => epAvatar(learner.name)).join("")}<span>${escapeHtml(plan.learners.map((learner) => learner.name).join(", "))}</span></p>` : ""}
     ${!mine && !plan.isSample ? `<p class="lp-card-line">${icon("user-round")}${escapeHtml(plan.author.name)}</p>` : ""}
     <div class="lp-card-actions">
       <button class="ep-button ep-button-secondary cl-small" type="button" data-lp-open="${plan.id}">Open</button>
+      ${role() === "student" ? downloadButton("lesson-plan", { id: plan.id, tone: "quiet", small: true }) : ""}
       ${plan.isSample && role() !== "system" && canAuthor() ? `<button class="ep-button ep-button-primary cl-small" type="button" data-lp-copy="${plan.id}">${icon("plus")}Use this plan</button>` : ""}
       ${plan.canEdit ? `<button class="ep-button ep-button-quiet cl-small" type="button" data-lp-edit="${plan.id}">${icon("pencil")}Edit</button>` : ""}
     </div>
@@ -290,11 +293,83 @@ function renderList() {
     ${body}`;
 }
 
+/* ---------- the child's lessons (My lessons, and a panel on Study plan) ---------- */
+
+// Today and later first, soonest on top; then earlier lessons, newest on top.
+function splitLessons(plans) {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const byTime = [...plans].sort((a, b) => new Date(a.scheduledAt) - new Date(b.scheduledAt));
+  const isNext = (plan) => plan.status === "scheduled" && new Date(plan.scheduledAt) >= today;
+  return { next: byTime.filter(isNext), earlier: byTime.filter((plan) => !isNext(plan)).reverse() };
+}
+
+function myLessonsView(plans) {
+  if (!plans.length) return epEmptyState({ title: "No lessons yet", text: "When your parent or teacher schedules a lesson for you, it appears here.", action: '<a class="ep-button ep-button-secondary" href="#learning-week">Open My week</a>' });
+  const { next, earlier } = splitLessons(plans);
+  const group = (title, iconName, list) => (list.length ? `<section class="lp-unscheduled"><h2 class="lw-heading">${icon(iconName)}${title}</h2><div class="lp-cards">${list.map((plan) => planCard(plan)).join("")}</div></section>` : "");
+  return `<nav class="lh-bar ep-card" aria-label="My lessons">
+      <a class="ep-button ep-button-secondary" href="#learning-week">${icon("calendar")}My week</a>
+      <div class="cl-actions">${downloadButton("lesson-plans", { label: "Download all" })}</div>
+    </nav>
+    <div class="ep-grid ep-stats lh-stats">
+      ${epStat({ value: String(next.length), label: "Coming up", iconName: "calendar", tone: "blue" })}
+      ${epStat({ value: String(plans.filter((plan) => plan.status === "taught").length), label: "Taught", iconName: "circle-check", tone: "green" })}
+      ${epStat({ value: String(plans.filter((plan) => plan.status === "missed").length), label: "Needs rescheduling", iconName: "triangle-alert", tone: "orange" })}
+    </div>
+    ${next.length ? group("Today and coming up", "calendar", next) : epNotice("Nothing coming up", "Your parent or teacher hasn't scheduled a new lesson yet.", { iconName: "calendar", tone: "blue" })}
+    ${group("Earlier lessons", "clock", earlier)}`;
+}
+
+async function showMyLessons({ quiet }) {
+  const route = "lesson-plans";
+  if (!quiet) shell(route, epLoadingState("Loading your lessons…"));
+  try {
+    const { plans } = await api("/api/lesson-plans?view=learner");
+    if (currentRoute() !== route) return;
+    state.tab = "mine";
+    state.list = { plans };
+    shell(route, myLessonsView(plans));
+  } catch (error) {
+    if (currentRoute() === route) shell(route, errorCard("Lessons unavailable", error));
+  }
+}
+
+// Study plan shows the next lessons and the latest earlier ones; My lessons has all of them.
+const panelNext = 6;
+const panelEarlier = 3;
+export async function studyPlanLessons() {
+  let body;
+  try {
+    const { plans } = await api("/api/lesson-plans?view=learner");
+    const { next, earlier } = splitLessons(plans);
+    const row = (plan) => {
+      const [label, tone, iconName] = planStatusInfo[plan.status];
+      return epRecord({
+        title: plan.title, detail: [formatWhen(plan.scheduledAt), chapterLine(plan), plan.author.name].filter(Boolean).join(" · "),
+        iconName, tone, badge: label, actions: `<button class="ep-button ep-button-secondary" type="button" data-lp-open="${plan.id}">Open</button>`,
+      });
+    };
+    const shown = [...next.slice(0, panelNext), ...earlier.slice(0, panelEarlier)];
+    body = shown.length ? `<div class="ep-record-list">${shown.map(row).join("")}</div>
+      <div class="ep-actions"><a class="ep-button ep-button-secondary" href="#lesson-plans">All my lessons (${plans.length}) ${icon("arrow")}</a></div>`
+      : '<p class="ep-empty-line">No lessons yet. When your parent or teacher schedules a lesson for you, it appears here.</p>';
+  } catch (error) {
+    body = `<p class="ep-empty-line" role="alert">Your lessons couldn't be loaded. ${escapeHtml(error.message)}</p>`;
+  }
+  return `<section class="ep-panel" data-lp-study-panel>${window.appShared.panelHeader("Lessons planned for you", "", "lesson")}<div class="ep-card ep-panel-body">${body}</div></section>`;
+}
+
+// Only the panel is redrawn, so an activity being typed on Study plan is kept.
+async function refreshStudyPlanLessons() {
+  const html = await studyPlanLessons();
+  const panel = document.querySelector("[data-lp-study-panel]");
+  if (panel && currentRoute() === "study-plan") panel.outerHTML = html;
+}
+
 async function showList({ quiet = false } = {}) {
   const route = "lesson-plans";
-  if (role() === "student") {
-    return shell(route, epEmptyState({ title: "Your lessons are in My week", text: "Lessons your teachers and parents plan for you appear in My week.", action: '<a class="ep-button ep-button-primary" href="#learning-week">Open My week</a>' }));
-  }
+  if (role() === "student") return showMyLessons({ quiet });
   const tabs = tabsFor();
   if (!tabs.some(([key]) => key === state.tab)) state.tab = tabs[0][0];
   if (!quiet) shell(route, epLoadingState("Loading lesson plans…"));
@@ -418,12 +493,20 @@ function teachOverlay(plan) {
   </div>`;
 }
 
+// Where "back" goes. A child returns to the page the lesson was opened from.
+function backLink(plan, mine) {
+  const places = { "learning-week": "Week", "lesson-plans": role() === "student" ? "My lessons" : "Lesson plans", "study-plan": "Study plan" };
+  const from = sessionStorage.getItem("edupilotPlanFrom");
+  const route = role() === "student" ? (places[from] ? from : "lesson-plans") : !mine && role() === "parent" && !plan.isSample ? "learning-week" : "lesson-plans";
+  return `<a class="lh-back" href="#${route}">${icon("arrow")}${places[route]}</a>`;
+}
+
 function renderPlan() {
   const plan = state.plan.plan;
   const mine = state.plan.mine;
   const objectives = [...plan.objectives.map((item) => `<li>${item.code ? `<span class="cl-code">${escapeHtml(item.code)}</span>` : ""}<span>${escapeHtml(item.text)}</span></li>`), ...plan.customObjectives.map((item) => `<li><span>${escapeHtml(item)}</span></li>`)];
   const totalMinutes = plan.steps.reduce((sum, step) => sum + step.minutes, 0);
-  return `<a class="lh-back" href="#${role() === "student" || (!mine && role() === "parent" && !plan.isSample) ? "learning-week" : "lesson-plans"}">${icon("arrow")}${role() === "student" || (!mine && role() === "parent" && !plan.isSample) ? "Week" : "Lesson plans"}</a>
+  return `${backLink(plan, mine)}
     ${state.revisionOffered ? epNotice("Plan a revision lesson?", `Some objectives weren't fully met. <button class="ep-button ep-button-primary cl-small" type="button" data-lp-revision>${icon("refresh")}Draft a revision plan</button>`, { iconName: "refresh", tone: "orange" }) : ""}
     ${mine && plan.aiDrafted && plan.status === "draft" ? epNotice("AI draft: check before sharing", "Parts of this plan were drafted by AI. Read every step before you schedule it.", { iconName: "sparkles", tone: "purple" }) : ""}
     <section class="ep-card lp-hero">
@@ -758,7 +841,7 @@ async function loadEditorChapters() {
 
 async function showEditor() {
   const route = "lesson-plan-edit";
-  if (!canAuthor()) return shell(route, epEmptyState({ title: "Lesson plans", text: "Teachers, tutors and parents plan lessons. Your lessons appear in My week.", action: '<a class="ep-button ep-button-primary" href="#learning-week">Open My week</a>' }));
+  if (!canAuthor()) return shell(route, epEmptyState({ title: "Lesson plans", text: "Teachers, tutors and parents plan lessons. Yours are in My lessons.", action: '<a class="ep-button ep-button-primary" href="#learning-week">Open My week</a>' }));
   shell(route, epLoadingState("Opening the planner…"));
   try {
     const prefill = JSON.parse(sessionStorage.getItem("edupilotPlanEdit") || "{}");
@@ -865,6 +948,7 @@ export function handleLessonPlansRealtime(message) {
   if (message.type !== "lesson-plans-updated") return;
   const route = currentRoute();
   if (route === "lesson-plans") void showList({ quiet: true });
+  if (route === "study-plan" && role() === "student") void refreshStudyPlanLessons();
   if (route === "lesson-plan" && !state.marking && !state.teach && !state.scheduling) void showPlan({ quiet: true });
 }
 
@@ -875,6 +959,8 @@ async function copyAndEdit(id) {
 }
 
 document.addEventListener("click", async (event) => {
+  const studyPlanLesson = currentRoute() === "study-plan" && event.target.closest("[data-lp-open]");
+  if (studyPlanLesson) return openPlan(studyPlanLesson.dataset.lpOpen);
   if (!lessonPlanRoutes.has(currentRoute())) return;
   const target = event.target.closest("button, a");
   if (!target) return;
